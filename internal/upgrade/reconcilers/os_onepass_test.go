@@ -23,11 +23,14 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	upgradecattlev1 "github.com/rancher/system-upgrade-controller/pkg/apis/upgrade.cattle.io/v1"
+	"github.com/rancher/wrangler/v3/pkg/genericcondition"
 	lifecyclev1alpha1 "github.com/suse/elemental-lifecycle-manager/api/v1alpha1"
 	"github.com/suse/elemental-lifecycle-manager/internal/plan"
 	"github.com/suse/elemental-lifecycle-manager/internal/upgrade"
 	"github.com/suse/elemental-lifecycle-manager/internal/upgrade/reconcilers"
 	"github.com/suse/elemental-lifecycle-manager/internal/upgrade/reconcilers/testutil"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -149,6 +152,97 @@ var _ = Describe("OSReconciler, one pass per node", func() {
 			Expect(worker.Spec.Prepare.Args[0]).To(ContainSubstring("get nodes --selector='node-role.kubernetes.io/control-plane'"))
 		})
 
+		// replaceNode gives a node another state, as the kubelet and the cluster would report it.
+		replaceNode := func(name string, controlPlane bool, opts ...testutil.NodeOpts) {
+			Expect(fakeClient.Delete(ctx, testutil.NewTestNode(name, controlPlane))).To(Succeed())
+			Expect(fakeClient.Create(ctx, testutil.NewTestNode(name, controlPlane, opts...))).To(Succeed())
+		}
+
+		notReady := func(node *corev1.Node) {
+			node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
+		}
+
+		cordoned := func(node *corev1.Node) {
+			node.Spec.Unschedulable = true
+		}
+
+		It("holds the worker plan back while a control plane node is not ready, although the control plane plan has completed", func() {
+			states["control-plane"] = testComplete
+			replaceNode("cp1", true, testutil.WithVersion(newKubernetes))
+			replaceNode("cp2", true, testutil.WithVersion(newKubernetes))
+			replaceNode("cp3", true, testutil.WithVersion(newKubernetes), notReady)
+
+			status, err := reconciler.Reconcile(ctx, config)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(status.State).To(Equal(lifecyclev1alpha1.UpgradeInProgress))
+			Expect(status.Message).To(ContainSubstring("waiting for them to be ready and schedulable"))
+			Expect(status.Message).To(ContainSubstring("cp3"))
+			Expect(status.Message).NotTo(ContainSubstring("cp1"))
+			Expect(order).To(Equal([]string{"elemental-os-control-plane-v1-0-0"}))
+
+			// The node is back: the worker plan follows.
+			replaceNode("cp3", true, testutil.WithVersion(newKubernetes))
+			order = nil
+			_, err = reconciler.Reconcile(ctx, config)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(order).To(Equal([]string{"elemental-os-control-plane-v1-0-0", "elemental-os-worker-v1-0-0"}))
+		})
+
+		It("holds the worker plan back while a control plane node is still cordoned", func() {
+			states["control-plane"] = testComplete
+			replaceNode("cp2", true, testutil.WithVersion(newKubernetes), cordoned)
+
+			status, err := reconciler.Reconcile(ctx, config)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(status.State).To(Equal(lifecyclev1alpha1.UpgradeInProgress))
+			Expect(status.Message).To(ContainSubstring("cp2"))
+			Expect(order).To(Equal([]string{"elemental-os-control-plane-v1-0-0"}))
+		})
+
+		It("reports the worker plan that exists also when a control plane node goes away later", func() {
+			states["control-plane"] = testComplete
+			wkPlan, err := plan.OSWorkerOnePass(config.ReleaseNamespacedName.Name, config.OS.Image, config.OS.Version, config.ReleaseVersion, newKubernetes, false, 1)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(fakeClient.Create(ctx, wkPlan)).To(Succeed())
+			replaceNode("cp1", true, testutil.WithVersion(newKubernetes), notReady)
+
+			status, err := reconciler.Reconcile(ctx, config)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(status.Message).To(Equal("elemental-os-worker-v1-0-0"))
+			Expect(order).To(Equal([]string{"elemental-os-control-plane-v1-0-0", "elemental-os-worker-v1-0-0"}))
+		})
+
+		It("does not hold the worker plan back for the Kubernetes version of a control plane node that was not rebooted", func() {
+			// The OS of the control plane nodes was on the target already: their pass changed nothing and the
+			// Kubernetes phase upgrades them. The worker plan must still be created, or the phase never ends.
+			states["control-plane"] = testComplete
+
+			_, err := reconciler.Reconcile(ctx, config)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(order).To(Equal([]string{"elemental-os-control-plane-v1-0-0", "elemental-os-worker-v1-0-0"}))
+		})
+
+		It("looks at the control plane plan first again when a control plane node joins while the workers are upgraded", func() {
+			states["control-plane"] = testComplete
+			for _, name := range []string{"cp1", "cp2", "cp3"} {
+				replaceNode(name, true, testutil.WithVersion(newKubernetes))
+			}
+			_, err := reconciler.Reconcile(ctx, config)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(order).To(HaveLen(2))
+
+			// SUC applies the control plane plan to the new node: the plan is at work again.
+			Expect(fakeClient.Create(ctx, testutil.NewTestNode("cp4", true, testutil.WithVersion(oldKubernetes)))).To(Succeed())
+			states["control-plane"] = ""
+			order = nil
+
+			status, err := reconciler.Reconcile(ctx, config)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(status.State).To(Equal(lifecyclev1alpha1.UpgradeInProgress))
+			Expect(order).To(Equal([]string{"elemental-os-control-plane-v1-0-0"}))
+			Expect(isOnePass(plans["elemental-os-control-plane-v1-0-0"])).To(BeTrue())
+		})
+
 		It("still pulls the OS image and the image of the Kubernetes upgrade on all nodes in advance", func() {
 			_, err := reconciler.Reconcile(ctx, config)
 			Expect(err).NotTo(HaveOccurred())
@@ -166,6 +260,74 @@ var _ = Describe("OSReconciler, one pass per node", func() {
 			status, err := reconciler.Reconcile(ctx, config)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(status.State).To(Equal(lifecyclev1alpha1.UpgradeSucceeded))
+		})
+	})
+
+	// The Lifecycle Manager keeps no state of its own: a process that starts in the middle of an upgrade, or a
+	// Release that is created again after it was deleted, finds the plans and the nodes as they are.
+	Context("when it starts in the middle of an upgrade", func() {
+		var real *reconcilers.OSReconciler
+
+		completed := func(p *upgradecattlev1.Plan) *upgradecattlev1.Plan {
+			p.Annotations["test/created-by"] = "the process before"
+			p.Status.Conditions = []genericcondition.GenericCondition{{Type: string(upgradecattlev1.PlanComplete), Status: corev1.ConditionTrue}}
+			return p
+		}
+
+		BeforeEach(func() {
+			real = reconcilers.NewOSReconciler(fakeClient, reconcilers.NewSUCPlanReconciler(fakeClient))
+			real.PackagedComponents = components
+			components.GenerateSnapshotFn = func(_ context.Context, _ *upgrade.Config) (*reconcilers.PackagedComponentsSnapshot, error) {
+				snapshots++
+				return &reconcilers.PackagedComponentsSnapshot{}, nil
+			}
+
+			// The control plane nodes are done, the workers are not.
+			createNodes(newKubernetes, oldKubernetes)
+			cpPlan, err := plan.OSControlPlaneOnePass(config.ReleaseNamespacedName.Name, config.OS.Image, config.OS.Version, config.ReleaseVersion, newKubernetes, false)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(fakeClient.Create(ctx, completed(cpPlan))).To(Succeed())
+		})
+
+		It("leaves the plan of the nodes that are done as it is and goes on with the worker plan", func() {
+			before := &upgradecattlev1.Plan{}
+			Expect(fakeClient.Get(ctx, client.ObjectKey{Namespace: plan.Namespace, Name: "elemental-os-control-plane-v1-0-0"}, before)).To(Succeed())
+
+			status, err := real.Reconcile(ctx, config)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(status.State).To(Equal(lifecyclev1alpha1.UpgradeInProgress))
+			Expect(status.Message).To(ContainSubstring("elemental-os-worker-v1-0-0"))
+
+			// SUC runs a job on a node again when the plan of the node changes or is created again. Neither happened.
+			after := &upgradecattlev1.Plan{}
+			Expect(fakeClient.Get(ctx, client.ObjectKey{Namespace: plan.Namespace, Name: "elemental-os-control-plane-v1-0-0"}, after)).To(Succeed())
+			Expect(after.ResourceVersion).To(Equal(before.ResourceVersion))
+			Expect(after.UID).To(Equal(before.UID))
+			Expect(after.Annotations).To(HaveKeyWithValue("test/created-by", "the process before"))
+
+			worker := &upgradecattlev1.Plan{}
+			Expect(fakeClient.Get(ctx, client.ObjectKey{Namespace: plan.Namespace, Name: "elemental-os-worker-v1-0-0"}, worker)).To(Succeed())
+			Expect(isOnePass(worker)).To(BeTrue())
+
+			// The plan that pulls images in advance belongs to the start of the phase and is not created again.
+			err = fakeClient.Get(ctx, client.ObjectKey{Namespace: plan.Namespace, Name: "elemental-os-prepull-v1-0-0"}, &upgradecattlev1.Plan{})
+			Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		})
+
+		It("changes no plan when the option is switched off in between: the workers get the OS now and Kubernetes in the Kubernetes phase", func() {
+			config.OnePass = false
+
+			_, err := real.Reconcile(ctx, config)
+			Expect(err).NotTo(HaveOccurred())
+
+			cp := &upgradecattlev1.Plan{}
+			Expect(fakeClient.Get(ctx, client.ObjectKey{Namespace: plan.Namespace, Name: "elemental-os-control-plane-v1-0-0"}, cp)).To(Succeed())
+			Expect(isOnePass(cp)).To(BeTrue())
+			Expect(cp.Annotations).To(HaveKeyWithValue("test/created-by", "the process before"))
+
+			worker := &upgradecattlev1.Plan{}
+			Expect(fakeClient.Get(ctx, client.ObjectKey{Namespace: plan.Namespace, Name: "elemental-os-worker-v1-0-0"}, worker)).To(Succeed())
+			Expect(isOnePass(worker)).To(BeFalse())
 		})
 	})
 

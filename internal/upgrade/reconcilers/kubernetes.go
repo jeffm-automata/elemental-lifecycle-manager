@@ -20,6 +20,7 @@ package reconcilers
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,6 +30,8 @@ import (
 	"github.com/suse/elemental-lifecycle-manager/internal/upgrade"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -154,8 +157,17 @@ func (r *KubernetesReconciler) Reconcile(ctx context.Context, config *upgrade.Co
 
 		// Verify that the Kubernetes version of the nodes managed by this plan matches the target release version.
 		// A completed worker plan whose nodes are gone has nothing to verify. The control plane plan is the first.
-		workersGone := i > 0 && len(result.Nodes) == 0
-		if !workersGone && !allNodesAtKubernetesVersion(result.Nodes, k8sConfig.Version) {
+		planNodes := result.Nodes
+		if config.OnePass {
+			// The plan may leave out nodes that have the version already. They are verified all the same.
+			planNodes, err = r.nodesOfKind(ctx, i == 0)
+			if err != nil {
+				return nil, fmt.Errorf("listing the nodes of plan %q: %w", p.Name, err)
+			}
+		}
+
+		workersGone := i > 0 && len(planNodes) == 0
+		if !workersGone && !allNodesAtKubernetesVersion(planNodes, k8sConfig.Version) {
 			return &upgrade.PhaseStatus{
 				State:   lifecyclev1alpha1.UpgradeInProgress,
 				Message: fmt.Sprintf("Plan %s completed, waiting for node upgrade verification", p.Name),
@@ -165,7 +177,7 @@ func (r *KubernetesReconciler) Reconcile(ctx context.Context, config *upgrade.Co
 		logger.Info("Kubernetes upgrade plan completed",
 			"plan", p.Name,
 			"namespace", p.Namespace,
-			"applied_on", getNodeNamesFromList(result.Nodes),
+			"applied_on", getNodeNamesFromList(planNodes),
 		)
 	}
 
@@ -244,7 +256,67 @@ func (r *KubernetesReconciler) preparePlans(ctx context.Context, config *upgrade
 		planList = append(planList, wkPlan)
 	}
 
+	if config.OnePass {
+		// With one pass per node the Kubernetes plans are only needed for the nodes that their pass did not bring
+		// to the version of the release. The others have been drained and restarted for it once and are left alone.
+		for _, p := range planList {
+			excludeNodesAtKubernetesVersion(p, allNodes.Items, k8sConfig.Version)
+		}
+	}
+
 	return planList, nil
+}
+
+// excludeNodesAtKubernetesVersion narrows the node selector of the given Kubernetes plan, so that SUC does not cordon,
+// drain and run a job on the nodes whose kubelet reports the target version already. The plan is not changed when no
+// node of its kind reports that version.
+//
+// A SUC Plan is not changed once it exists, so this only has an effect when the plan is created: a node that joins
+// the cluster later is not in the list and is upgraded by the plan like any other node.
+func excludeNodesAtKubernetesVersion(p *upgradecattlev1.Plan, nodes []corev1.Node, targetVersion string) {
+	if p.Spec.NodeSelector == nil {
+		return
+	}
+
+	selector, err := metav1.LabelSelectorAsSelector(p.Spec.NodeSelector)
+	if err != nil {
+		return
+	}
+
+	var done []string
+	for _, node := range nodes {
+		hostname := node.Labels[corev1.LabelHostname]
+		if hostname == "" || !selector.Matches(labels.Set(node.Labels)) {
+			continue
+		}
+		if kubeletVersionMatches(node.Status.NodeInfo.KubeletVersion, targetVersion) {
+			done = append(done, hostname)
+		}
+	}
+
+	if len(done) == 0 {
+		return
+	}
+
+	slices.Sort(done)
+	p.Spec.NodeSelector.MatchExpressions = append(p.Spec.NodeSelector.MatchExpressions, metav1.LabelSelectorRequirement{
+		Key:      corev1.LabelHostname,
+		Operator: metav1.LabelSelectorOpNotIn,
+		Values:   done,
+	})
+}
+
+// nodesOfKind lists the control plane nodes, or the worker nodes, of the cluster.
+func (r *KubernetesReconciler) nodesOfKind(ctx context.Context, controlPlane bool) ([]corev1.Node, error) {
+	allNodes := &corev1.NodeList{}
+	if err := r.List(ctx, allNodes); err != nil {
+		return nil, err
+	}
+
+	return slices.DeleteFunc(allNodes.Items, func(node corev1.Node) bool {
+		_, isControlPlane := node.Labels[plan.ControlPlaneLabel]
+		return isControlPlane != controlPlane
+	}), nil
 }
 
 // plansRequired reports whether the given Kubernetes SUC Plans have to be reconciled,

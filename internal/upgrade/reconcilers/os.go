@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -103,7 +104,20 @@ func (r *OSReconciler) Reconcile(ctx context.Context, config *upgrade.Config) (*
 
 	// reconcile each plan in the prepared list.
 	var pending *upgrade.PhaseStatus
-	for _, p := range plans {
+	for i, p := range plans {
+		// One pass: a worker node takes the Kubernetes version of the release with its reboot, which it may only do
+		// when the control plane is on that version and serves. A completed control plane plan says that the jobs
+		// have ended, not that every control plane node is back, so the worker plan is not created before they are.
+		if onePass && i > 0 {
+			hold, err := r.holdWorkerPlan(ctx, p, nodes)
+			if err != nil {
+				return nil, err
+			}
+			if hold != nil {
+				return hold, nil
+			}
+		}
+
 		result, err := r.sucReconciler.Reconcile(ctx, p)
 		if err != nil {
 			return nil, fmt.Errorf("reconciling OS upgrade plan %q: %w", p.Name, err)
@@ -134,6 +148,44 @@ func (r *OSReconciler) Reconcile(ctx context.Context, config *upgrade.Config) (*
 	return &upgrade.PhaseStatus{
 		State:   lifecyclev1alpha1.UpgradeSucceeded,
 		Message: "All nodes upgraded successfully",
+	}, nil
+}
+
+// holdWorkerPlan returns the status to report instead of creating the given worker plan, or nil when the plan
+// exists already or may be created: all control plane nodes are ready and schedulable.
+//
+// The Kubernetes version of the control plane nodes is not looked at here. A control plane node that was not
+// brought to the version of the release in its pass (its operating system was on the target already, so it was not
+// rebooted) is left to the Kubernetes phase, and the prepare step of the worker plan then stages nothing either.
+func (r *OSReconciler) holdWorkerPlan(ctx context.Context, wkPlan *upgradecattlev1.Plan, nodes []corev1.Node) (*upgrade.PhaseStatus, error) {
+	err := r.Get(ctx, client.ObjectKeyFromObject(wkPlan), &upgradecattlev1.Plan{})
+	if err == nil {
+		// SUC applies a plan that exists whatever is reported here, so its status is what has to be shown.
+		return nil, nil
+	}
+	if !apierrors.IsNotFound(err) {
+		return nil, fmt.Errorf("retrieving worker plan %q: %w", wkPlan.Name, err)
+	}
+
+	var out []string
+	for i := range nodes {
+		node := &nodes[i]
+		if _, isControlPlane := node.Labels[plan.ControlPlaneLabel]; !isControlPlane {
+			continue
+		}
+		if !isNodeReady(node) || node.Spec.Unschedulable {
+			out = append(out, node.Name)
+		}
+	}
+
+	if len(out) == 0 {
+		return nil, nil
+	}
+
+	return &upgrade.PhaseStatus{
+		State: lifecyclev1alpha1.UpgradeInProgress,
+		Message: fmt.Sprintf("Control plane nodes upgraded, waiting for them to be ready and schedulable before worker nodes are upgraded: %s",
+			strings.Join(out, ", ")),
 	}, nil
 }
 

@@ -21,6 +21,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -80,7 +83,13 @@ var _ = Describe("OS plans that upgrade Kubernetes in the same pass", func() {
 			Expect(stage).ToNot(ContainSubstring("get nodes"))
 
 			Expect(cp.Spec.Upgrade.Args).To(HaveLen(1))
-			Expect(cp.Spec.Upgrade.Args[0]).To(ContainSubstring(`upgrader "$INCOMING" && install_staged_kubernetes && chroot /host reboot`))
+			script := cp.Spec.Upgrade.Args[0]
+			Expect(script).To(ContainSubstring(`if ! upgrader "$INCOMING"; then`))
+			Expect(script).To(ContainSubstring("if ! install_staged_kubernetes; then"))
+			// The binary is installed after the OS upgrade and before the reboot, and nothing follows the reboot but the wait.
+			Expect(strings.Index(script, `if ! upgrader "$INCOMING"`)).To(BeNumerically("<", strings.Index(script, "if ! install_staged_kubernetes")))
+			Expect(strings.Index(script, "if ! install_staged_kubernetes")).To(BeNumerically("<", strings.Index(script, "\nchroot /host reboot\n")))
+			Expect(script).To(HaveSuffix("exit 1\n"))
 		})
 
 		It("make a worker node look at the control plane nodes before it stages anything", func() {
@@ -145,8 +154,9 @@ var _ = Describe("OS plans that upgrade Kubernetes in the same pass", func() {
 		return string(out), err
 	}
 
-	// runUpgrade runs the upgrade step against the fake node and reports whether the OS upgrade ran and whether the node was rebooted.
-	runUpgrade := func(host string, upgraderFails bool) (output string, upgraded, rebooted bool, err error) {
+	// runUpgradeWith runs the upgrade step against the fake node and reports whether the OS upgrade ran and whether the
+	// node was asked to reboot. With goesDown the reboot ends the step, as it does on a node: the step is killed.
+	runUpgradeWith := func(host string, upgraderFails, goesDown bool) (output string, upgraded, rebooted bool, err error) {
 		script, parseErr := parseUpgradeScriptFor(osImage, true)
 		Expect(parseErr).ToNot(HaveOccurred())
 
@@ -156,18 +166,40 @@ var _ = Describe("OS plans that upgrade Kubernetes in the same pass", func() {
 		if upgraderFails {
 			upgrader += "exit 1\n"
 		}
+		chroot := "#!/bin/sh\nprintf '%s' \"$*\" > \"$CALLS/chroot\"\n"
+		if goesDown {
+			// A step that ends with the reboot request is run in place of its shell: there is no step left to end,
+			// the exit status of the request is the result of the step.
+			chroot += "[ \"$PPID\" = \"$TEST_PID\" ] || kill -KILL $PPID\n"
+		}
 		Expect(os.WriteFile(filepath.Join(bin, "upgrader"), []byte(upgrader), 0o755)).To(Succeed())
-		Expect(os.WriteFile(filepath.Join(bin, "chroot"), []byte("#!/bin/sh\nprintf '%s' \"$*\" > \"$CALLS/chroot\"\n"), 0o755)).To(Succeed())
+		Expect(os.WriteFile(filepath.Join(bin, "chroot"), []byte(chroot), 0o755)).To(Succeed())
 
 		cmd := exec.Command(osUpgradeShell, "-c", script)
 		cmd.Env = []string{
 			"HOST=" + host,
 			"CALLS=" + calls,
+			"REBOOT_WAIT=1",
+			"TEST_PID=" + strconv.Itoa(os.Getpid()),
 			"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"),
 		}
 		out, err := cmd.CombinedOutput()
 
 		return string(out), read(filepath.Join(calls, "upgrader")) == osImage, read(filepath.Join(calls, "chroot")) == "/host reboot", err
+	}
+
+	runUpgrade := func(host string, upgraderFails bool) (output string, upgraded, rebooted bool, err error) {
+		return runUpgradeWith(host, upgraderFails, true)
+	}
+
+	// endedByReboot is how a step ends that has rebooted its node: it is killed, it does not exit.
+	endedByReboot := func(err error) bool {
+		exitErr, ok := err.(*exec.ExitError)
+		if !ok {
+			return false
+		}
+		status, ok := exitErr.Sys().(syscall.WaitStatus)
+		return ok && status.Signaled()
 	}
 
 	Describe("Prepare step", func() {
@@ -228,12 +260,22 @@ var _ = Describe("OS plans that upgrade Kubernetes in the same pass", func() {
 			Expect(filepath.Join(host, "run", "elemental-onepass")).ToNot(BeAnExistingFile())
 		})
 
-		It("refuses a node that runs a newer version", func() {
+		// Changed with the hardening: this step used to fail on such a node, which also kept the node from its OS
+		// upgrade for ever. Without the option the node gets its OS upgrade, so it does with it.
+		It("stages nothing on a node that has a newer version, and does not fail: the node still gets its OS upgrade", func() {
 			host := newHost("")
 			out, err := runStage(host, "#!/bin/sh\necho 'rke2 version v1.36.9+rke2r1 (older)'\n", false, "")
-			Expect(err).To(HaveOccurred(), out)
+			Expect(err).ToNot(HaveOccurred(), out)
 			Expect(out).To(ContainSubstring("newer rke2"))
+			Expect(out).To(ContainSubstring("Nothing is staged"))
 			Expect(filepath.Join(host, binPath+".elemental-staged")).ToNot(BeAnExistingFile())
+			Expect(filepath.Join(host, "run", "elemental-onepass")).ToNot(BeAnExistingFile())
+
+			out, upgraded, rebooted, err := runUpgrade(host, false)
+			Expect(endedByReboot(err)).To(BeTrue(), out)
+			Expect(upgraded).To(BeTrue())
+			Expect(rebooted).To(BeTrue())
+			Expect(read(filepath.Join(host, binPath))).To(Equal(oldBinary))
 		})
 
 		It("stages on a worker node when all control plane nodes report the target version", func() {
@@ -260,7 +302,7 @@ var _ = Describe("OS plans that upgrade Kubernetes in the same pass", func() {
 			Expect(err).ToNot(HaveOccurred(), out)
 
 			out, upgraded, rebooted, err := runUpgrade(host, false)
-			Expect(err).ToNot(HaveOccurred(), out)
+			Expect(endedByReboot(err)).To(BeTrue(), out)
 			Expect(upgraded).To(BeTrue())
 			Expect(rebooted).To(BeTrue())
 
@@ -275,26 +317,65 @@ var _ = Describe("OS plans that upgrade Kubernetes in the same pass", func() {
 		It("reboots a node on which nothing is staged without touching its Kubernetes binary", func() {
 			host := newHost("")
 			out, upgraded, rebooted, err := runUpgrade(host, false)
-			Expect(err).ToNot(HaveOccurred(), out)
+			Expect(endedByReboot(err)).To(BeTrue(), out)
 			Expect(upgraded).To(BeTrue())
 			Expect(rebooted).To(BeTrue())
 			Expect(read(filepath.Join(host, binPath))).To(Equal(oldBinary))
 			Expect(filepath.Join(host, binPath+".elemental-previous")).ToNot(BeAnExistingFile())
 		})
 
-		It("does not touch the Kubernetes binary and does not reboot when the OS upgrade fails", func() {
+		// The job of a node must not complete before the node is back: SUC would make the node schedulable and
+		// take the next control plane node out while this one is still restarting.
+		It("never reports success after it has asked for the reboot, also when the step outlives the request", func() {
+			host := newHost("")
+			out, err := runStage(host, newBinary, false, "")
+			Expect(err).ToNot(HaveOccurred(), out)
+
+			out, upgraded, rebooted, err := runUpgradeWith(host, false, false)
+			Expect(upgraded).To(BeTrue())
+			Expect(rebooted).To(BeTrue())
+			Expect(err).To(HaveOccurred(), out)
+			Expect(endedByReboot(err)).To(BeFalse())
+			Expect(out).To(ContainSubstring("is still up after 1 seconds"))
+		})
+
+		It("does not touch the Kubernetes binary, does not reboot and leaves nothing staged when the OS upgrade fails", func() {
 			host := newHost("")
 			out, err := runStage(host, newBinary, false, "")
 			Expect(err).ToNot(HaveOccurred(), out)
 
 			out, upgraded, rebooted, err := runUpgrade(host, true)
 			Expect(err).To(HaveOccurred(), out)
+			Expect(endedByReboot(err)).To(BeFalse())
 			Expect(upgraded).To(BeTrue())
 			Expect(rebooted).To(BeFalse())
+			Expect(out).To(ContainSubstring("the OS upgrade failed"))
 			Expect(read(filepath.Join(host, binPath))).To(Equal(oldBinary))
+			Expect(filepath.Join(host, binPath+".elemental-previous")).ToNot(BeAnExistingFile())
+			Expect(filepath.Join(host, binPath+".elemental-staged")).ToNot(BeAnExistingFile())
+			Expect(filepath.Join(host, "run", "elemental-onepass")).ToNot(BeAnExistingFile())
 		})
 
-		It("fails without a reboot when the staged binary is gone or was changed", func() {
+		It("upgrades the node in one pass on the attempt that follows a failed OS upgrade", func() {
+			host := newHost("")
+			out, err := runStage(host, newBinary, false, "")
+			Expect(err).ToNot(HaveOccurred(), out)
+			out, _, rebooted, err := runUpgrade(host, true)
+			Expect(err).To(HaveOccurred(), out)
+			Expect(rebooted).To(BeFalse())
+
+			// The next pod of the job: prepare step, then upgrade step.
+			out, err = runStage(host, newBinary, false, "")
+			Expect(err).ToNot(HaveOccurred(), out)
+			out, upgraded, rebooted, err := runUpgrade(host, false)
+			Expect(endedByReboot(err)).To(BeTrue(), out)
+			Expect(upgraded).To(BeTrue())
+			Expect(rebooted).To(BeTrue())
+			Expect(read(filepath.Join(host, binPath))).To(Equal(newBinary))
+			Expect(read(filepath.Join(host, binPath+".elemental-previous"))).To(Equal(oldBinary))
+		})
+
+		It("fails without a reboot when the staged binary is gone or was changed, and leaves nothing staged", func() {
 			host := newHost("")
 			out, err := runStage(host, newBinary, false, "")
 			Expect(err).ToNot(HaveOccurred(), out)
@@ -305,14 +386,87 @@ var _ = Describe("OS plans that upgrade Kubernetes in the same pass", func() {
 			Expect(rebooted).To(BeFalse())
 			Expect(out).To(ContainSubstring("is not the one that was staged"))
 			Expect(read(filepath.Join(host, binPath))).To(Equal(oldBinary))
+			Expect(filepath.Join(host, binPath+".elemental-staged")).ToNot(BeAnExistingFile())
+			Expect(filepath.Join(host, "run", "elemental-onepass")).ToNot(BeAnExistingFile())
 
+			out, err = runStage(host, newBinary, false, "")
+			Expect(err).ToNot(HaveOccurred(), out)
 			Expect(os.Remove(filepath.Join(host, binPath+".elemental-staged"))).To(Succeed())
 			out, _, rebooted, err = runUpgrade(host, false)
 			Expect(err).To(HaveOccurred(), out)
 			Expect(rebooted).To(BeFalse())
 			Expect(out).To(ContainSubstring("is missing"))
+			Expect(filepath.Join(host, "run", "elemental-onepass")).ToNot(BeAnExistingFile())
+
+			// The attempt after it stages again and upgrades the node in one pass.
+			out, err = runStage(host, newBinary, false, "")
+			Expect(err).ToNot(HaveOccurred(), out)
+			out, _, rebooted, err = runUpgrade(host, false)
+			Expect(endedByReboot(err)).To(BeTrue(), out)
+			Expect(rebooted).To(BeTrue())
+			Expect(read(filepath.Join(host, binPath))).To(Equal(newBinary))
 		})
 
+		It("leaves the binary in use as it is and does not reboot when the binary cannot be replaced", func() {
+			host := newHost("")
+			out, err := runStage(host, newBinary, false, "")
+			Expect(err).ToNot(HaveOccurred(), out)
+
+			// The installation cannot be completed: the environment file of the unit cannot be written.
+			Expect(os.MkdirAll(filepath.Join(host, "opt", "rke2", "lib", "systemd", "system", "rke2-server.env"), 0o755)).To(Succeed())
+
+			out, upgraded, rebooted, err := runUpgrade(host, false)
+			Expect(err).To(HaveOccurred(), out)
+			Expect(endedByReboot(err)).To(BeFalse())
+			Expect(upgraded).To(BeTrue())
+			Expect(rebooted).To(BeFalse())
+			Expect(read(filepath.Join(host, binPath))).To(Equal(oldBinary))
+			Expect(filepath.Join(host, binPath+".elemental-previous")).ToNot(BeAnExistingFile())
+			Expect(filepath.Join(host, binPath+".elemental-staged")).ToNot(BeAnExistingFile())
+			Expect(filepath.Join(host, "run", "elemental-onepass")).ToNot(BeAnExistingFile())
+		})
+
+		// The pod was lost between the installation of the binary and the reboot, or the node came back on its
+		// previous snapshot: the previous operating system with the binary of the release already in place.
+		It("upgrades the OS again and keeps the binaries as they are on a node that has the new binary but not the new OS", func() {
+			host := newHost("")
+			out, err := runStage(host, newBinary, false, "")
+			Expect(err).ToNot(HaveOccurred(), out)
+			out, _, rebooted, err := runUpgrade(host, false)
+			Expect(endedByReboot(err)).To(BeTrue(), out)
+			Expect(rebooted).To(BeTrue())
+
+			// The node is on the previous OS (no deployment file names the target image) with the new binary.
+			out, err = runStage(host, newBinary, false, "")
+			Expect(err).ToNot(HaveOccurred(), out)
+			Expect(out).To(ContainSubstring("Nothing is staged"))
+
+			out, upgraded, rebooted, err := runUpgrade(host, false)
+			Expect(endedByReboot(err)).To(BeTrue(), out)
+			Expect(upgraded).To(BeTrue())
+			Expect(rebooted).To(BeTrue())
+			Expect(out).To(ContainSubstring("No Kubernetes binary is staged"))
+			Expect(read(filepath.Join(host, binPath))).To(Equal(newBinary))
+			// The binary of before the upgrade is still the one that is kept.
+			Expect(read(filepath.Join(host, binPath+".elemental-previous"))).To(Equal(oldBinary))
+		})
+
+		It("confirms a node that is back on the target OS with the new binary: nothing staged, no upgrade, no reboot, success", func() {
+			host := newHost(fmt.Sprintf(ociDeployment, osImage))
+			Expect(os.WriteFile(filepath.Join(host, binPath), []byte(newBinary), 0o755)).To(Succeed())
+
+			out, err := runStage(host, newBinary, false, "")
+			Expect(err).ToNot(HaveOccurred(), out)
+			Expect(out).To(ContainSubstring("Nothing is staged"))
+
+			out, upgraded, rebooted, err := runUpgrade(host, false)
+			Expect(err).ToNot(HaveOccurred(), out)
+			Expect(upgraded).To(BeFalse())
+			Expect(rebooted).To(BeFalse())
+			Expect(read(filepath.Join(host, binPath))).To(Equal(newBinary))
+		})
+
+		// A release that only changes Kubernetes: the node is not rebooted in this phase.
 		It("leaves Kubernetes to the Kubernetes phase on a node whose OS is on the target already", func() {
 			host := newHost(fmt.Sprintf(ociDeployment, osImage))
 			out, err := runStage(host, newBinary, false, "")
@@ -324,6 +478,7 @@ var _ = Describe("OS plans that upgrade Kubernetes in the same pass", func() {
 			Expect(rebooted).To(BeFalse())
 			Expect(out).To(ContainSubstring("left to the Kubernetes upgrade phase"))
 			Expect(read(filepath.Join(host, binPath))).To(Equal(oldBinary))
+			Expect(filepath.Join(host, binPath+".elemental-previous")).ToNot(BeAnExistingFile())
 			Expect(filepath.Join(host, binPath+".elemental-staged")).ToNot(BeAnExistingFile())
 			Expect(filepath.Join(host, "run", "elemental-onepass")).ToNot(BeAnExistingFile())
 		})

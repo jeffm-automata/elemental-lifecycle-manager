@@ -14,7 +14,7 @@ SOURCE=$(grep -F "uri: " "$DEPLOYMENT" 2>/dev/null || true)
 # version next to the running one. It is recorded in a marker that does not survive a reboot.
 KUBERNETES_MARKER="${KUBERNETES_MARKER:-$HOST/run/elemental-onepass}"
 
-# A node that is not rebooted keeps its Kubernetes version: the Kubernetes upgrade phase handles it.
+# Removes what the prepare step has staged. A node that is not rebooted keeps its Kubernetes version.
 discard_staged_kubernetes() {
     [ -e "$KUBERNETES_MARKER" ] || return 0
     STAGED_BIN=""
@@ -24,7 +24,7 @@ discard_staged_kubernetes() {
         rm -f "$HOST$STAGED_BIN.elemental-staged"
     fi
     rm -f "$KUBERNETES_MARKER"
-    echo "Kubernetes $STAGED_VERSION was staged, but the node is not rebooted. It is left to the Kubernetes upgrade phase."
+    echo "Kubernetes $STAGED_VERSION was staged, but the node is not rebooted. $1"
 }
 
 # Puts the staged binary in place of the running one, so that the reboot into the new operating
@@ -51,15 +51,27 @@ install_staged_kubernetes() {
         return 1
     fi
 
-    # The binary that is replaced stays on the node: the operating system snapshots do not contain it.
-    ln -f "$TARGET_BIN" "$TARGET_BIN.elemental-previous"
-    mv -f "$STAGED" "$TARGET_BIN"
-
+    # A step that fails here leaves the binary in use as it is: the job fails and its next attempt starts over.
     UNITS="$(dirname "$TARGET_BIN")/../lib/systemd/system"
     if [ -d "$UNITS" ]; then
         for component in server agent; do
-            grep -sq '^HOME=' "$UNITS/rke2-$component.env" || printf '\nHOME=/root\n' >> "$UNITS/rke2-$component.env"
+            if ! grep -sq '^HOME=' "$UNITS/rke2-$component.env"; then
+                if ! printf '\nHOME=/root\n' >> "$UNITS/rke2-$component.env"; then
+                    echo "ERROR: $UNITS/rke2-$component.env could not be written. The node is not rebooted."
+                    return 1
+                fi
+            fi
         done
+    fi
+
+    # The binary that is replaced stays on the node: the operating system snapshots do not contain it.
+    if ! ln -f "$TARGET_BIN" "$TARGET_BIN.elemental-previous"; then
+        echo "ERROR: the Kubernetes binary $STAGED_BIN could not be kept as $STAGED_BIN.elemental-previous. The node is not rebooted."
+        return 1
+    fi
+    if ! mv -f "$STAGED" "$TARGET_BIN"; then
+        echo "ERROR: the staged Kubernetes binary could not be moved to $STAGED_BIN. The node is not rebooted."
+        return 1
     fi
 
     rm -f "$KUBERNETES_MARKER"
@@ -74,7 +86,7 @@ if [ -n "$CURRENT" ]; then
 	CURRENT=${CURRENT#"$prefix"}
     if [ "$CURRENT" = "$INCOMING" ]; then
         echo "Active OS image is already at correct version $OS_VERSION. Upgrade has been performed."
-{{ if .OnePass }}        discard_staged_kubernetes
+{{ if .OnePass }}        discard_staged_kubernetes "It is left to the Kubernetes upgrade phase."
 {{ end }}        exit 0
     fi
 fi
@@ -93,10 +105,32 @@ case "$SOURCE" in
         INSTALLED=$(sed -n 's/^osImage:[[:space:]]*\(.*[^[:space:]]\)[[:space:]]*$/\1/p' "$RELEASE_MARKER" 2>/dev/null | head -n 1)
         if [ -n "$INSTALLED" ] && [ "$INSTALLED" = "$OS_IMAGE" ]; then
             echo "System was installed from OS image $OS_IMAGE. No upgrade needed."
-{{ if .OnePass }}            discard_staged_kubernetes
+{{ if .OnePass }}            discard_staged_kubernetes "It is left to the Kubernetes upgrade phase."
 {{ end }}            exit 0
         fi
         ;;
 esac
 
-{{ if .FetchRemote }}USE_LOCAL_IMAGES=false {{ end }}upgrader "$INCOMING"{{ if .OnePass }} && install_staged_kubernetes{{ end }} && chroot /host reboot
+{{ if .OnePass }}# A failure before the reboot leaves the node on its operating system and on its Kubernetes version, and
+# leaves nothing staged: the next attempt of the job starts with its prepare step again.
+if ! {{ if .FetchRemote }}USE_LOCAL_IMAGES=false {{ end }}upgrader "$INCOMING"; then
+    echo "ERROR: the OS upgrade failed. The Kubernetes binary of the node is not touched and the node is not rebooted."
+    discard_staged_kubernetes "The next attempt stages it again."
+    exit 1
+fi
+
+if ! install_staged_kubernetes; then
+    discard_staged_kubernetes "The next attempt stages it again."
+    exit 1
+fi
+
+chroot /host reboot
+
+# This step must not report success: the job is done when a later pod finds the node on the target operating
+# system, which it can only do once the node is back and ready. A step that ended here before the node went
+# down would let the next node be taken out while this one is still restarting.
+sleep "${REBOOT_WAIT:-900}" || true
+echo "ERROR: the node was asked to reboot but is still up after ${REBOOT_WAIT:-900} seconds."
+exit 1
+{{ else }}{{ if .FetchRemote }}USE_LOCAL_IMAGES=false {{ end }}upgrader "$INCOMING" && chroot /host reboot
+{{ end }}

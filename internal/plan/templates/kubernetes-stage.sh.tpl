@@ -62,8 +62,11 @@ fi
 NEW_NUMBER=$(version_number "$NEW_VERSION")
 CURRENT_NUMBER=$(version_number "$CURRENT_VERSION")
 if [ -n "$NEW_NUMBER" ] && [ -n "$CURRENT_NUMBER" ] && [ "$CURRENT_NUMBER" -gt "$NEW_NUMBER" ]; then
-    echo "ERROR: the node runs a newer rke2 than $KUBERNETES_VERSION"
-    exit 1
+    # Not a reason to hold back the operating system of the node: as without this step, the node gets its
+    # operating system now and the Kubernetes upgrade phase decides about its Kubernetes version.
+    echo "The node has a newer rke2 ($CURRENT_VERSION) than $KUBERNETES_VERSION. Nothing is staged."
+    pull_os_image
+    exit 0
 fi
 {{ if .Worker }}
 # A worker node must not run a newer Kubernetes than the control plane. The plan of the worker nodes is created when

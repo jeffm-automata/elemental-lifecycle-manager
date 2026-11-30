@@ -24,9 +24,11 @@ Below you can find further information on the intricacies of each upgrade phase.
 
 For this phase, LCM proceeds to create [SUC Plans](https://github.com/rancher/system-upgrade-controller/tree/master#api-documentation) for the `control-plane` and `worker` node upgrades. These plans specify the operations that each SUC created workload must perform, as well as the nodes on which they should be applied. 
 
-LCM deploys the aforementioned `SUC Plans` in **sequence**, where the `worker` node plan is **only** deployed if the `control-plane` node plan has been marked as completed, signaling that all `control-plane` nodes are successfully upgraded.
+On a cluster with more than one `control-plane` node, LCM deploys both `SUC Plans` at the **same time**: the operating system of a `worker` node does not depend on that of the `control-plane` nodes, and the Kubernetes API stays available because `control-plane` nodes are upgraded one at a time. One `control-plane` node and one `worker` node are then upgraded in parallel.
 
-After each plan is deployed, SUC creates the corresponding upgrade workloads for the targeted node group. Each workload handles a single node, and SUC creates them **sequentially**, ensuring that nodes within the group are upgraded one at a time. Each created workload uses the [SUSE/elemental](https://github.com/SUSE/elemental/tree/main) tool stack to perform the necessary upgrade steps.
+On a cluster with a single `control-plane` node, LCM deploys the `SUC Plans` in **sequence**, where the `worker` node plan is **only** deployed if the `control-plane` node plan has been marked as completed. The Kubernetes API of such a cluster is unavailable while its `control-plane` node reboots, and a `worker` node could not be drained during that time.
+
+After each plan is deployed, SUC creates the corresponding upgrade workloads for the targeted node group. Each workload handles a single node, and SUC creates the workloads of a plan **sequentially**, ensuring that nodes within the group are upgraded one at a time. Each created workload uses the [SUSE/elemental](https://github.com/SUSE/elemental/tree/main) tool stack to perform the necessary upgrade steps.
 
 A successful node operating system upgrade is indicated by the node rebooting and becoming available again. Once this happens, SUC creates the workload for the next node. The operating system upgrade phase is marked as `Completed` only after all `control-plane` and `worker` workloads complete successfully.
 

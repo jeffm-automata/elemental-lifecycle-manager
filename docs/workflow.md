@@ -30,6 +30,8 @@ After each plan is deployed, SUC creates the corresponding upgrade workloads for
 
 Before a node is cordoned and drained, its workload pulls the operating system image of the desired release in a preparation step. The time it takes to download the image is therefore not part of the time during which the node is unavailable for its regular workloads.
 
+So that the nodes do not each wait for the image when their turn comes, LCM also creates a third `SUC Plan`, `elemental-os-prepull-<version>`, together with the first upgrade plan. It runs on up to five nodes at the same time, neither cordons nor drains a node and does nothing but pull the operating system image. The upgrade plans do not wait for it: a node that has not pulled the image when its turn comes pulls it in its own preparation step.
+
 A successful node operating system upgrade is indicated by the node rebooting and becoming available again. Once this happens, SUC creates the workload for the next node. The operating system upgrade phase is marked as `Completed` only after all `control-plane` and `worker` workloads complete successfully.
 
 ## Kubernetes Upgrade Phase

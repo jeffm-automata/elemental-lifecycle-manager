@@ -30,6 +30,9 @@ const (
 
 	// ControlPlaneLabel is an identifier of control plane nodes.
 	ControlPlaneLabel = "node-role.kubernetes.io/control-plane"
+
+	// hostnameLabel is a label that every node of a cluster has.
+	hostnameLabel = "kubernetes.io/hostname"
 )
 
 func basePlan(name string, drain bool) *upgradecattlev1.Plan {

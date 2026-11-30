@@ -92,7 +92,12 @@ enableHTTP2: false
 # Upgrades the operating system and Kubernetes of a node in one pass: every node is cordoned, drained and
 # rebooted once, and starts the new Kubernetes version on the new operating system. When disabled, the
 # operating system of all nodes is upgraded first and Kubernetes in a second round over all nodes.
-onePassUpgrade: false
+#
+# CARRIED BUILD (0.3.1-e3p.3, carried release 1.37.2-30.1-e3p.6): on in the chart that the project serves, so that an upgrade
+# to the carried release visits every node once without any action of the user. The controller itself still defaults to off
+# (ELEMENTAL_UPGRADE_ONE_PASS unset), and so does the chart on the branch agent/ONEPASS2-one-pass-per-node. Set to false for
+# the two-round upgrade.
+onePassUpgrade: true
 
 extraArgs: []
 extraEnv: []

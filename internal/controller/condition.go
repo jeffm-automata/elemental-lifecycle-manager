@@ -37,6 +37,45 @@ func setCondition(release *lifecyclev1alpha1.Release, conditionType string, stat
 	})
 }
 
+// componentsOnlyMessage is the message of the conditions of the phases that a change of the component
+// configuration leaves out.
+const componentsOnlyMessage = "Version %s is applied: only the configuration of the release components is reconciled, no node is upgraded"
+
+// markNodePhasesApplied marks the phases that upgrade nodes as having nothing to do, because the version
+// of the Release is the one that is applied. Called before initializePendingConditions.
+func markNodePhasesApplied(release *lifecyclev1alpha1.Release, phases []upgrade.Phase) {
+	for _, phase := range phases {
+		if phase.VisitsNodes() {
+			setCondition(release, phase.ConditionType(), metav1.ConditionTrue,
+				lifecyclev1alpha1.VersionApplied, fmt.Sprintf(componentsOnlyMessage, release.Status.Version))
+		}
+	}
+}
+
+// componentsOnly reports whether the Release is reconciled for a change of its component configuration alone:
+// its version was applied before this generation, and the phases that upgrade nodes were marked so when the
+// conditions of this generation were set up.
+func componentsOnly(release *lifecyclev1alpha1.Release, phases []upgrade.Phase) bool {
+	if release.Status.Version == "" || release.Status.Version != release.Spec.Version {
+		return false
+	}
+
+	marked := false
+	for _, phase := range phases {
+		if !phase.VisitsNodes() {
+			continue
+		}
+
+		cond := apimeta.FindStatusCondition(release.Status.Conditions, phase.ConditionType())
+		if cond == nil || cond.Reason != lifecyclev1alpha1.VersionApplied {
+			return false
+		}
+		marked = true
+	}
+
+	return marked
+}
+
 // initializePendingConditions marks all upgrade relevant conditions as pending.
 func initializePendingConditions(release *lifecyclev1alpha1.Release, phases []upgrade.Phase) {
 	// apply LCM related condition before everything else.

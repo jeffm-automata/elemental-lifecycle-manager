@@ -53,6 +53,8 @@ func NewPipeline(handlers ...PhaseHandler) *Pipeline {
 // - A phase has not yet succeeded (allowing retry on next reconcile)
 // - All phases complete successfully - a completed phase is a phase with a
 // status marked as either 'Succeeded' or 'Skipped'
+//
+// The phases that upgrade nodes are left out when the config asks for the components only.
 func (p *Pipeline) Reconcile(ctx context.Context, config *Config) (*Result, error) {
 	result := &Result{
 		PhaseStates: make(map[Phase]*PhaseStatus),
@@ -63,6 +65,12 @@ func (p *Pipeline) Reconcile(ctx context.Context, config *Config) (*Result, erro
 	}
 
 	for _, handler := range p.handlers {
+		if config.ComponentsOnly && handler.Phase().VisitsNodes() {
+			// The version of the Release is applied: a change of the configuration of its components
+			// visits no node. The phase is left out and reports nothing.
+			continue
+		}
+
 		status, err := handler.Reconcile(ctx, config)
 		if err != nil {
 			return result, &PhaseError{Phase: handler.Phase(), Err: err}

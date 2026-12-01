@@ -53,6 +53,10 @@ type Config struct {
 	// the node is cordoned, drained and rebooted once for both. It only applies to in place upgrades.
 	// Without it the operating system of all nodes is upgraded first and Kubernetes in a second round.
 	OnePass bool
+	// ComponentsOnly is set when the version of the Release is applied already and only the configuration of
+	// its components was changed. No node is visited: the charts whose configuration differs from what is
+	// installed are brought to it, at the chart versions that they have.
+	ComponentsOnly bool
 	// OS contains all upgrade configurations related to the target operating system.
 	OS *OSConfig
 	// Kubernetes contains all upgrade configurations related to the target Kubernetes distribution.
@@ -143,6 +147,11 @@ type RuntimeSecretValueSource struct {
 	Name string
 	// Keys specifies the data entries containing the desired values as seen in the Secret.
 	Keys []string
+}
+
+// Configured reports whether the Release gives values for the chart.
+func (c RuntimeHelmChartConfig) Configured() bool {
+	return (c.Values != nil && len(c.Values.Raw) != 0) || c.ValuesFrom.SecretRef != nil
 }
 
 // ReplaceNodes reports whether the nodes are replaced by an external actor instead of being upgraded in place.

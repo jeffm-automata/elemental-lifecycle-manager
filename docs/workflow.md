@@ -114,3 +114,17 @@ When a `HelmChart` resource is created or updated, the `Helm Controller` creates
 LCM repeats this process for each Helm chart that is both defined in the release manifest and present on the cluster. Charts from the `core platform` manifest are upgraded **before** charts from the `solution` release manifest. Declared chart dependencies are **always** upgraded first. Charts that are defined in the release manifest but missing from the cluster are skipped. Charts that are already running at the desired version are not upgraded.
 
 This phase is marked as `Completed` only after all Helm charts defined in the release manifest have been successfully upgraded or skipped.
+
+## Changing the configuration of a component without an upgrade
+
+The values of a Helm chart of the release can be changed while the release stays the same: edit `spec.componentConfiguration` of a `Release` whose version is applied (`spec.version` equals `status.version`) and do not change anything else. The validating webhook accepts such an update when no upgrade is in progress; a change of any other field still needs an increment of the version.
+
+LCM then reconciles the Helm charts only:
+
+* The operating system and Kubernetes phases do not run. Their conditions are `True` with the reason `VersionApplied`. No SUC Plan is created, changed or deleted, and no node is cordoned, drained or rebooted.
+* A chart is updated only when its values (or the Secret that its values come from) differ from what its `HelmChart` resource holds. Charts whose configuration did not change are not touched, and neither are charts that are not installed.
+* The version of a chart never changes. A chart that is installed at another version than the one in the release manifest is left as it is; if the `Release` configures that chart, the phase fails and says so.
+* The `HelmChart` resource of a chart that is updated this way gets the failure policy `retry`, unless it has a failure policy already. The default of the `Helm Controller` (`reinstall`) uninstalls a chart whose upgrade has failed; values that a chart does not accept must not take the chart away.
+* Applying the same configuration again changes nothing.
+
+Values that a chart does not accept fail the Helm job. The `Helm Controller` retries such a job for a very long time, and the `Release` can not be edited while an upgrade is in progress. For a change of the configuration LCM therefore reports the chart as failed after two failed attempts of its job, with the last error that Helm printed in the job's log: `HelmChartsUpgraded` (or `PriorityHelmChartsUpgraded`, `LCMUpgraded`) and `Applied` become `False` with the reason `Failed`. From that state the `Release` can be edited again: correct the values, or go on to a later release version, which is applied like any other upgrade. LCM keeps looking at the job; if it succeeds after all, the conditions become `True`.

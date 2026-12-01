@@ -203,6 +203,20 @@ func main() {
 
 	sucPlanReconciler := reconcilers.NewSUCPlanReconciler(k8sClient)
 
+	// The reason of a failed chart upgrade is read from the log of the Helm job.
+	jobFailures, err := helm.NewJobFailures()
+	if err != nil {
+		setupLog.Error(err, "unable to create the reader of Helm job failures")
+		os.Exit(1)
+	}
+
+	lcmHelmReconciler := reconcilers.NewLCMHelmReconciler(k8sClient, helmClient)
+	priorityHelmReconciler := reconcilers.NewPriorityHelmReconciler(k8sClient, helmClient)
+	standardHelmReconciler := reconcilers.NewStandardHelmReconciler(k8sClient, helmClient)
+	for _, r := range []*reconcilers.HelmReconciler{lcmHelmReconciler, priorityHelmReconciler, standardHelmReconciler} {
+		r.JobFailure = jobFailures.Read
+	}
+
 	// One pass per node is opt-in: without the variable nothing changes.
 	onePassUpgrade, _ := strconv.ParseBool(os.Getenv("ELEMENTAL_UPGRADE_ONE_PASS"))
 	if onePassUpgrade {
@@ -215,20 +229,20 @@ func main() {
 		Client:             mgr.GetClient(),
 		Scheme:             mgr.GetScheme(),
 		RetrieveManifest:   release.RetrieveManifest,
-		AutoUpgradeHandler: reconcilers.NewLCMHelmReconciler(k8sClient, helmClient),
+		AutoUpgradeHandler: lcmHelmReconciler,
 		ChartVersion:       os.Getenv("LCM_CHART_VERSION"),
 		HelmClient:         helmClient,
 		Recorder:           mgr.GetEventRecorder("elemental-lifecycle-manager"),
 		OnePassUpgrade:     onePassUpgrade,
 		Pipeline: upgrade.NewPipeline(
-			reconcilers.NewPriorityHelmReconciler(k8sClient, helmClient),
+			priorityHelmReconciler,
 			osReconciler,
 			reconcilers.NewKubernetesReconciler(
 				k8sClient,
 				sucPlanReconciler,
 				packagedComponentsHandler,
 			),
-			reconcilers.NewStandardHelmReconciler(k8sClient, helmClient),
+			standardHelmReconciler,
 		),
 		RawManifests: make(map[string][]byte),
 	}).SetupWithManager(mgr); err != nil {

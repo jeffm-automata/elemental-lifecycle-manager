@@ -68,6 +68,10 @@ const (
 	// UpgradeSkipped indicates that the upgrade has been skipped.
 	UpgradeSkipped = "Skipped"
 
+	// VersionApplied indicates that a phase has nothing to do because the version of the Release is the one
+	// that is applied already: only the configuration of the release components was changed.
+	VersionApplied = "VersionApplied"
+
 	// UpgradeSucceeded indicates that the upgrade process has been successful.
 	UpgradeSucceeded = "Succeeded"
 

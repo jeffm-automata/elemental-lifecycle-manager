@@ -29,6 +29,14 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 )
 
+// descriptionOf is what the test releases record about a revision: only a failed one has a description.
+func descriptionOf(revision int, status common.Status) string {
+	if status == common.StatusFailed {
+		return fmt.Sprintf("revision %d", revision)
+	}
+	return ""
+}
+
 var _ = Describe("StorageClient", func() {
 	var (
 		clientset *fake.Clientset
@@ -43,7 +51,7 @@ var _ = Describe("StorageClient", func() {
 			Name:      name,
 			Namespace: namespace,
 			Version:   revision,
-			Info:      &releasev1.Info{Status: status},
+			Info:      &releasev1.Info{Status: status, Description: descriptionOf(revision, status)},
 			Chart:     &chart.Chart{Metadata: &chart.Metadata{Name: name, Version: chartVersion}},
 			Config:    map[string]any{"revision": revision},
 		}
@@ -80,7 +88,19 @@ var _ = Describe("StorageClient", func() {
 				Namespace:    "cattle-system",
 				Config:       map[string]any{"revision": float64(1)},
 				Revisions:    1,
+				Status:       "deployed",
 			}))
+		})
+
+		It("should tell a failed latest revision, with what Helm recorded about it", func() {
+			store("cattle-system", "rancher", 1, "2.12.0", common.StatusSuperseded)
+			store("cattle-system", "rancher", 2, "2.12.0", common.StatusFailed)
+
+			info, err := client.RetrieveRelease("rancher")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(info.Revisions).To(Equal(2))
+			Expect(info.Status).To(Equal("failed"))
+			Expect(info.Description).To(Equal("revision 2"))
 		})
 
 		It("should return the latest revision", func() {

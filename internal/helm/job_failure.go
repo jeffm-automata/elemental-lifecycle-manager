@@ -29,6 +29,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client/config"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 const (
@@ -36,6 +37,9 @@ const (
 	jobFailureTimeout = 10 * time.Second
 	// jobFailureMaxLength is the longest failure text that is reported.
 	jobFailureMaxLength = 600
+	// jobFailureLogLines and jobFailureLogBytes bound what is read and kept of a pod's log: its end.
+	jobFailureLogLines = 80
+	jobFailureLogBytes = 256 * 1024
 )
 
 // JobFailures reads how often and why the attempts of a Helm job have failed, from the pods of the job.
@@ -94,19 +98,44 @@ func (j *JobFailures) Read(ctx context.Context, job *batchv1.Job) (int32, string
 		return attempts, ""
 	}
 
-	// The log of the attempt that failed last: that of the container before the restart, when there was one.
-	options := &corev1.PodLogOptions{
-		TailLines:  ptr.To(int64(60)),
-		LimitBytes: ptr.To(int64(32 * 1024)),
-		Previous:   newest.Status.Phase != corev1.PodFailed && restartedAfterFailure(newest),
+	// The log of the attempt that failed last: that of the container before the restart, when there was one,
+	// else (or when that log is gone) the log of the container as it is.
+	previous := newest.Status.Phase != corev1.PodFailed && restartedAfterFailure(newest)
+	raw, err := j.podLog(ctx, newest, previous)
+	if err != nil && previous {
+		raw, err = j.podLog(ctx, newest, false)
 	}
-
-	raw, err := j.clientset.CoreV1().Pods(newest.Namespace).GetLogs(newest.Name, options).DoRaw(ctx)
 	if err != nil {
+		logf.FromContext(ctx).Info("The log of a failed attempt of a Helm job could not be read",
+			"pod", newest.Name, "error", err.Error())
 		return attempts, ""
 	}
 
-	return attempts, FailureFromLog(string(raw))
+	reason := FailureFromLog(raw)
+	if reason == "" && previous {
+		// The container before the restart left nothing that reads as an error of Helm: the one that runs may have.
+		if current, err := j.podLog(ctx, newest, false); err == nil {
+			reason = FailureFromLog(current)
+		}
+	}
+	return attempts, reason
+}
+
+// podLog returns the end of the log of the given pod. Only the number of lines is limited in the request:
+// a limit in bytes cuts a long tail at its end, where the error is.
+func (j *JobFailures) podLog(ctx context.Context, pod *corev1.Pod, previous bool) (string, error) {
+	raw, err := j.clientset.CoreV1().Pods(pod.Namespace).GetLogs(pod.Name, &corev1.PodLogOptions{
+		TailLines: ptr.To(int64(jobFailureLogLines)),
+		Previous:  previous,
+	}).DoRaw(ctx)
+	if err != nil {
+		return "", err
+	}
+
+	if len(raw) > jobFailureLogBytes {
+		raw = raw[len(raw)-jobFailureLogBytes:]
+	}
+	return string(raw), nil
 }
 
 // failedAttempts returns the number of failed attempts that the given pod of a Job stands for.

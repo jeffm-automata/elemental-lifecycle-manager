@@ -121,9 +121,13 @@ var _ = Describe("Reason of a failed Helm job", func() {
 			attempts, _ := NewJobFailuresFor(clientset).Read(context.Background(), job)
 
 			Expect(attempts).To(Equal(int32(4)))
+			// The fake client answers "fake logs", which has no error of Helm: the log of the container that runs is read as well.
 			requests := logRequests(clientset)
-			Expect(requests).To(HaveLen(1))
+			Expect(requests).To(HaveLen(2))
 			Expect(requests[0].Previous).To(BeTrue())
+			Expect(requests[1].Previous).To(BeFalse())
+			Expect(requests[0].LimitBytes).To(BeNil())
+			Expect(*requests[0].TailLines).To(BeNumerically(">", 0))
 		})
 
 		It("counts failed pods, and reads the log of the newest of them", func() {

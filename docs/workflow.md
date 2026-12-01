@@ -30,6 +30,38 @@ After each plan is deployed, SUC creates the corresponding upgrade workloads for
 
 A successful node operating system upgrade is indicated by the node rebooting and becoming available again. Once this happens, SUC creates the workload for the next node. The operating system upgrade phase is marked as `Completed` only after all `control-plane` and `worker` workloads complete successfully.
 
+### One pass per node (optional)
+
+By default every node is visited twice: once in this phase and once in the Kubernetes upgrade phase, and it is cordoned and drained both times. With the chart value `onePassUpgrade: true` (environment variable `ELEMENTAL_UPGRADE_ONE_PASS=true` of the LCM deployment) a node is brought to the operating system **and** the Kubernetes version of the release in one visit, as long as at least one node does not run that Kubernetes version yet:
+
+* The preparation step of each workload runs from the [rancher/rke2-upgrade](https://github.com/rancher/rke2-upgrade/tree/master) image of the desired Kubernetes version. Before the node is cordoned, it copies the new `rke2` binary next to the one in use (`<path>.elemental-staged`), records that in `/run/elemental-onepass` and asks the node to pull the operating system image. A `worker` node only stages the binary if all `control-plane` nodes report the desired Kubernetes version. Nothing that is in use is changed in this step.
+* After the operating system upgrade has succeeded, and right before the reboot, the workload moves the staged binary into place. The binary that was in use is kept as `<path>.elemental-previous`. The node then reboots once and starts the desired Kubernetes version on the new operating system.
+* The `worker` plan is **only** deployed after the `control-plane` plan has completed **and every `control-plane` node is ready and schedulable**: a `worker` node must not run a newer Kubernetes version than the control plane.
+* The job of a node covers both upgrades, so these plans set a job deadline of 45 minutes instead of the default of SUC.
+* The Kubernetes upgrade phase that follows finds all nodes at the desired Kubernetes version, creates no `SUC Plans` and proceeds with the packaged components validation. The state of the packaged components that it compares against is recorded before the first node is upgraded.
+
+A node that is not rebooted in this phase, because it already runs the operating system image of the release, keeps its Kubernetes version: what was staged for it is removed. The same holds for a `worker` node that found a `control-plane` node on another Kubernetes version, and for a node that has a newer `rke2` than the release. The Kubernetes upgrade phase then creates its `SUC Plans` as described below, but **only for the nodes that do not report the desired Kubernetes version**: the node selector of each plan leaves out the nodes that do (`kubernetes.io/hostname NotIn ...`), so a node that was upgraded in one visit is not cordoned and drained a second time. Without the option the plans select all nodes, as before.
+
+A release that only changes the operating system gets the plans and the order of the default (the option has no effect when all nodes report the Kubernetes version of the release). A release that only changes Kubernetes is upgraded in two rounds, as with the default: the workload of this phase finds the operating system on the target, removes what it staged and does not reboot, and the Kubernetes upgrade phase upgrades the nodes.
+
+#### What happens when something fails
+
+| Where | State of the node | What LCM and SUC do |
+|---|---|---|
+| The preparation step fails (before the cordon) | untouched and schedulable | the pod is retried by its job |
+| The operating system upgrade fails | cordoned, previous operating system, previous Kubernetes version, running; nothing is left staged | the workload ends with an error **without a reboot and without touching the `rke2` binary**; the next pod of the job starts with the preparation step again. When the job fails for good the node stays cordoned, as it does without the option |
+| The staged binary is missing or changed, or it cannot be put in place | as above; the new operating system snapshot exists and is used by the next reboot | as above; the next pod stages again and upgrades the operating system again |
+| The pod is lost between the installation of the binary and the reboot | cordoned, previous operating system; the new binary is in place but the running `rke2` is the previous one | the next pod finds the binary in place, stages nothing, upgrades the operating system again and reboots |
+| The node does not come back, or `rke2` does not start on it | `NotReady` and cordoned | the job cannot finish and fails at its deadline (45 minutes for these plans). **No other node is touched**: the plan upgrades one node at a time and the `worker` plan does not exist before the `control-plane` plan has completed and all `control-plane` nodes are ready and schedulable. The previous binary is `<path>.elemental-previous` |
+
+The workload never reports success after it has asked for the reboot: the job of a node completes when a later pod finds the node on the operating system of the release, and that pod can only run on a node that is back and ready. SUC therefore makes a node schedulable, and takes the next node, only after the node before it has returned.
+
+LCM keeps no state of its own about an upgrade. A process that starts in the middle of one (after a restart, or because it was moved by a drain) and a `Release` that is created again after it was deleted find the `SUC Plans` and the nodes as they are: existing plans are neither changed nor created again, so SUC runs no job on a node that it has upgraded. After a `Release` is deleted, SUC finishes the plans that exist; no further plan is created.
+
+When a `Release` is changed while it is applied, the plans of the version before may still be at work on a node. With the option, nothing of the new version is started while such a plan has a job that has not ended (`Applied` reports `Waiting for plans of another version to finish on their nodes: ...`); plans of another version that are not at work, a failed plan with no job left running included, are deleted. Without this, a second `control-plane` plan beside the first could take two `control-plane` nodes out at the same time, and deleting a plan that is at work would leave its node cordoned.
+
+The operating system snapshots of a node do not contain the `rke2` binary. A node that falls back to its previous snapshot after the reboot therefore runs the previous operating system with the new Kubernetes version; the next pod of its job upgrades the operating system again.
+
 ## Kubernetes Upgrade Phase
 
 ![Kubernetes upgrade phase](images/lcm-k8s-upgrade-process.png)

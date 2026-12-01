@@ -71,6 +71,10 @@ type ReleaseReconciler struct {
 
 	// HelmClient is used to inspect the Helm releases installed on the cluster.
 	HelmClient helm.Client
+
+	// OnePassUpgrade makes upgrades bring a node to the operating system and the Kubernetes version
+	// of a release in one visit instead of two. Off by default.
+	OnePassUpgrade bool
 }
 
 // +kubebuilder:rbac:groups=lifecycle.suse.com,resources=releases,verbs=get;list;watch;create;update;patch;delete
@@ -431,10 +435,16 @@ func (r *ReleaseReconciler) parseUpgradeConfig(ctx context.Context, manifest *re
 		return nil, fmt.Errorf("checking whether Rancher manages SUC: %w", err)
 	}
 
-	return upgrade.NewConfig(manifest,
+	config, err = upgrade.NewConfig(manifest,
 		release.Spec.Version,
 		types.NamespacedName{Name: release.Name, Namespace: release.Namespace},
 		&upgrade.RuntimeConfig{DrainOpts: opts, HelmCharts: runtimeCharts})
+	if err != nil {
+		return nil, err
+	}
+	config.OnePass = r.OnePassUpgrade
+
+	return config, nil
 }
 
 // handleSUCOwner determines which is the owner of the system-upgrade-controller. If Rancher is deployed, then

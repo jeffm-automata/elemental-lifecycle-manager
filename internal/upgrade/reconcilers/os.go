@@ -35,6 +35,11 @@ import (
 type OSReconciler struct {
 	client.Client
 	sucReconciler PlanReconciler
+
+	// PackagedComponents takes the snapshot of the packaged components of the Kubernetes distribution that
+	// the Kubernetes phase compares against. It is only used when nodes are upgraded in one pass, because the
+	// Kubernetes version then changes during this phase. Optional.
+	PackagedComponents KubernetesPackagedComponentsHandler
 }
 
 func NewOSReconciler(c client.Client, sucReconciler PlanReconciler) *OSReconciler {
@@ -58,9 +63,18 @@ func (r *OSReconciler) Reconcile(ctx context.Context, config *upgrade.Config) (*
 		"release", config.ReleaseNamespacedName.Name)
 
 	// prepare an ordered list of SUC Plans for the different node types of the cluster.
-	plans, err := r.preparePlans(ctx, config)
+	plans, onePass, err := r.preparePlans(ctx, config)
 	if err != nil {
 		return nil, fmt.Errorf("preparing OS upgrade plans: %w", err)
+	}
+
+	if onePass && r.PackagedComponents != nil {
+		// The nodes start the target Kubernetes version during this phase. The Kubernetes phase waits for the
+		// packaged components to follow and needs their state from before the first node is upgraded for that.
+		// An existing snapshot of this release is returned as it is.
+		if _, err := r.PackagedComponents.GenerateSnapshot(ctx, config); err != nil {
+			return nil, fmt.Errorf("generating Kubernetes packaged components snapshot: %w", err)
+		}
 	}
 
 	// reconcile each plan in the prepared list.
@@ -93,29 +107,66 @@ func (r *OSReconciler) Reconcile(ctx context.Context, config *upgrade.Config) (*
 // preparePlans determines which types of SUC Plans does the cluster need and returns a list of ordered SUC plans ready for reconciliation.
 // Control plane plans are always ordered before worker plans, ensuring that all control-plane nodes are upgraded before any worker upgrade
 // operation starts.
-func (r *OSReconciler) preparePlans(ctx context.Context, config *upgrade.Config) ([]*upgradecattlev1.Plan, error) {
+//
+// With the one pass option, and as long as a node does not run the Kubernetes version of the release, the plans also bring
+// the nodes to that version and the returned flag is set.
+func (r *OSReconciler) preparePlans(ctx context.Context, config *upgrade.Config) ([]*upgradecattlev1.Plan, bool, error) {
 	osConfig := config.OS
-	cpPlan, err := plan.OSControlPlane(config.ReleaseNamespacedName.Name, osConfig.Image, osConfig.Version, config.ReleaseVersion, osConfig.DrainOpts.ControlPlane)
+
+	allNodes := &corev1.NodeList{}
+	if err := r.List(ctx, allNodes); err != nil {
+		return nil, false, fmt.Errorf("listing cluster nodes: %w", err)
+	}
+
+	releaseName := config.ReleaseNamespacedName.Name
+	onePass := onePassRequired(config, allNodes.Items)
+
+	var cpPlan *upgradecattlev1.Plan
+	var err error
+	if onePass {
+		cpPlan, err = plan.OSControlPlaneOnePass(releaseName, osConfig.Image, osConfig.Version, config.ReleaseVersion, config.Kubernetes.Version, osConfig.DrainOpts.ControlPlane)
+	} else {
+		cpPlan, err = plan.OSControlPlane(releaseName, osConfig.Image, osConfig.Version, config.ReleaseVersion, osConfig.DrainOpts.ControlPlane)
+	}
 	if err != nil {
-		return nil, fmt.Errorf("generating OS control-plane plan: %w", err)
+		return nil, false, fmt.Errorf("generating OS control-plane plan: %w", err)
 	}
 
 	planList := []*upgradecattlev1.Plan{cpPlan}
 
-	allNodes := &corev1.NodeList{}
-	if err := r.List(ctx, allNodes); err != nil {
-		return nil, fmt.Errorf("listing cluster nodes: %w", err)
-	}
-
 	if !isControlPlaneOnlyCluster(allNodes.Items) {
-		wkPlan, err := plan.OSWorker(config.ReleaseNamespacedName.Name, osConfig.Image, osConfig.Version, config.ReleaseVersion, osConfig.DrainOpts.Worker)
+		var wkPlan *upgradecattlev1.Plan
+		if onePass {
+			wkPlan, err = plan.OSWorkerOnePass(releaseName, osConfig.Image, osConfig.Version, config.ReleaseVersion, config.Kubernetes.Version, osConfig.DrainOpts.Worker)
+		} else {
+			wkPlan, err = plan.OSWorker(releaseName, osConfig.Image, osConfig.Version, config.ReleaseVersion, osConfig.DrainOpts.Worker)
+		}
 		if err != nil {
-			return nil, fmt.Errorf("generating OS worker plan: %w", err)
+			return nil, false, fmt.Errorf("generating OS worker plan: %w", err)
 		}
 		planList = append(planList, wkPlan)
 	}
 
-	return planList, nil
+	return planList, onePass, nil
+}
+
+// onePassRequired reports whether the OS plans also have to bring the nodes to the Kubernetes version of the release.
+//
+// That is the case when the option is set and at least one node does not report that version. When all nodes report it,
+// the release does not change the Kubernetes version, or the nodes have been upgraded already: the OS plans are then the
+// same as without the option. A SUC Plan is not changed once it exists, so the decision only matters when a plan is created.
+func onePassRequired(config *upgrade.Config, nodes []corev1.Node) bool {
+	if !config.OnePass || config.Kubernetes == nil || config.Kubernetes.Version == "" {
+		return false
+	}
+
+	for _, node := range nodes {
+		if !kubeletVersionMatches(node.Status.NodeInfo.KubeletVersion, config.Kubernetes.Version) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // isControlPlaneOnlyCluster returns true if all nodes in the cluster are control plane nodes.

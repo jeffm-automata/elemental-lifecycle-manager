@@ -239,8 +239,49 @@ func (r *HelmReconciler) reconcileChart(ctx context.Context, chartConfig *upgrad
 		return helm.ChartStateInProgress, "", r.updateHelmChart(ctx, chartConfig, existing)
 	}
 
+	if r.componentsOnly {
+		// With the failure policy retry the job of the Helm Controller ends without an error when "helm upgrade"
+		// has failed, and is started again, every minute. What Helm recorded for the release is what tells.
+		if detail, failed := failedWithValuesOf(existing, helmRelease); failed {
+			return helm.ChartStateFailed, detail, nil
+		}
+	}
+
 	// HelmChart exists with target version, check job status
 	return r.evaluateHelmChartJobStatus(ctx, existing)
+}
+
+const (
+	// helmStatusFailed is the status Helm records for a revision whose installation or upgrade failed.
+	helmStatusFailed = "failed"
+	// helmFailureMaxLength is the longest description of a failed revision that is reported.
+	helmFailureMaxLength = 600
+)
+
+// failedWithValuesOf reports whether the latest revision of the Helm release has failed with the values that
+// the given HelmChart resource states now, and what Helm recorded about it. A failed revision with other values
+// is the attempt before a correction: the job of the corrected values has not run yet. Values that come from
+// Secrets are not known here, so with them every failed latest revision counts.
+func failedWithValuesOf(chart *helmv1.HelmChart, release *helm.ReleaseInfo) (string, bool) {
+	if release == nil || release.Status != helmStatusFailed {
+		return "", false
+	}
+
+	if len(chart.Spec.ValuesSecrets) == 0 {
+		stated, err := helm.MergeHelmValues(chart.Spec.ValuesContent, chart.Spec.Values)
+		if err != nil || !equality.Semantic.DeepEqual(normalizeValues(stated), normalizeValues(release.Config)) {
+			return "", false
+		}
+	}
+
+	detail := "Helm recorded revision " + fmt.Sprint(release.Revisions) + " of the release as failed"
+	if description := strings.Join(strings.Fields(release.Description), " "); description != "" {
+		if len(description) > helmFailureMaxLength {
+			description = description[:helmFailureMaxLength] + "…"
+		}
+		detail += ": " + description
+	}
+	return detail, true
 }
 
 // reconcileUnmanagedChartConfig handles, for a change of the configuration alone, a chart that is installed

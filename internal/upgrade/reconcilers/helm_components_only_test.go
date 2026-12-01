@@ -358,6 +358,74 @@ var _ = Describe("HelmReconciler, for a change of the component configuration al
 		})
 	})
 
+	Context("when the API server refuses what the chart renders from the new values", func() {
+		const refusal = `Upgrade "changed" failed: Deployment.apps "changed" is invalid: metadata.labels: Invalid value`
+
+		// failedRelease is what Helm keeps after such an upgrade: a failed revision with the values it was tried with.
+		failedRelease := func(config map[string]any) {
+			mockHelm.RetrieveReleaseFn = func(string) (*helm.ReleaseInfo, error) {
+				return &helm.ReleaseInfo{ChartVersion: testChartVersion, Namespace: testNamespace, Config: config, Revisions: 7,
+					Status: "failed", Description: refusal}, nil
+			}
+		}
+
+		BeforeEach(func() {
+			installed(changedChart, testChartVersion, changedJob)
+			installed(otherChart, testChartVersion, otherJob)
+
+			_, err := reconciler.Reconcile(ctx, componentsOnly(`{"podLabels":{"not a key!":"x"}}`))
+			Expect(err).NotTo(HaveOccurred())
+		})
+
+		It("reports the failure that Helm recorded, although the Job of the Helm Controller completes without an error", func() {
+			// With the failure policy retry the job image ends with exit 0 after a failed "helm upgrade".
+			replaceJob(changedJob, testutil.NewTestJob(changedJob, reconcilers.HelmChartNamespace, true).Status)
+			failedRelease(map[string]any{"podLabels": map[string]any{"not a key!": "x"}})
+
+			status, err := reconciler.Reconcile(ctx, componentsOnly(`{"podLabels":{"not a key!":"x"}}`))
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(status.State).To(Equal(lifecyclev1alpha1.UpgradeFailed))
+			Expect(status.Message).To(Equal("Chart changed upgrade failed: Helm recorded revision 7 of the release as failed: " + refusal))
+		})
+
+		It("reports it as well while the Job, which is started again and again, is running", func() {
+			replaceJob(changedJob, batchv1.JobStatus{Active: 1})
+			failedRelease(map[string]any{"podLabels": map[string]any{"not a key!": "x"}})
+
+			status, err := reconciler.Reconcile(ctx, componentsOnly(`{"podLabels":{"not a key!":"x"}}`))
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(status.State).To(Equal(lifecyclev1alpha1.UpgradeFailed))
+		})
+
+		It("waits for the Job of corrected values: the failed revision is the attempt before the correction", func() {
+			failedRelease(map[string]any{"podLabels": map[string]any{"not a key!": "x"}})
+			corrected := componentsOnly(`{"podLabels":{"key":"x"}}`)
+
+			status, err := reconciler.Reconcile(ctx, corrected)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(status.State).To(Equal(lifecyclev1alpha1.UpgradeInProgress))
+			Expect(get(changedChart).Spec.Values.Raw).To(MatchJSON(`{"podLabels":{"key":"x"}}`))
+
+			status, err = reconciler.Reconcile(ctx, corrected)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(status.State).To(Equal(lifecyclev1alpha1.UpgradeInProgress))
+		})
+
+		It("does not look at what Helm recorded when a chart is upgraded with a release", func() {
+			replaceJob(changedJob, testutil.NewTestJob(changedJob, reconcilers.HelmChartNamespace, true).Status)
+			failedRelease(map[string]any{"podLabels": map[string]any{"not a key!": "x"}})
+			config := componentsOnly(`{"podLabels":{"not a key!":"x"}}`)
+			config.ComponentsOnly = false
+
+			status, err := reconciler.Reconcile(ctx, config)
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(status.State).To(Equal(lifecyclev1alpha1.UpgradeSucceeded))
+		})
+	})
+
 	It("adds the reason to a chart whose Job has failed for good, also when a chart is upgraded with a release", func() {
 		helmChart := testutil.NewTestHelmChartCR(changedChart, reconcilers.HelmChartNamespace, testChartVersion)
 		helmChart.Status.JobName = changedJob

@@ -126,7 +126,7 @@ var _ = Describe("OSReconciler, one pass per node", func() {
 			createNodes(oldKubernetes, oldKubernetes)
 		})
 
-		It("upgrades the control plane nodes in one pass before the worker plan exists", func() {
+		It("upgrades the control plane nodes in one pass and holds the worker plan back, also with several control plane nodes", func() {
 			status, err := reconciler.Reconcile(ctx, config)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(status.State).To(Equal(lifecyclev1alpha1.UpgradeInProgress))
@@ -168,6 +168,70 @@ var _ = Describe("OSReconciler, one pass per node", func() {
 			Expect(fakeClient.Delete(ctx, testutil.NewTestNode(name, controlPlane))).To(Succeed())
 			Expect(fakeClient.Create(ctx, testutil.NewTestNode(name, controlPlane, opts...))).To(Succeed())
 		}
+
+		notReady := func(node *corev1.Node) {
+			node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
+		}
+
+		cordoned := func(node *corev1.Node) {
+			node.Spec.Unschedulable = true
+		}
+
+		It("holds the worker plan back while a control plane node is not ready, although the control plane plan has completed", func() {
+			states["control-plane"] = testComplete
+			replaceNode(nodeCP1, true, testutil.WithVersion(newKubernetes))
+			replaceNode(nodeCP2, true, testutil.WithVersion(newKubernetes))
+			replaceNode(nodeCP3, true, testutil.WithVersion(newKubernetes), notReady)
+
+			status, err := reconciler.Reconcile(ctx, config)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(status.State).To(Equal(lifecyclev1alpha1.UpgradeInProgress))
+			Expect(status.Message).To(ContainSubstring("waiting for them to be ready and schedulable"))
+			Expect(status.Message).To(ContainSubstring(nodeCP3))
+			Expect(status.Message).NotTo(ContainSubstring(nodeCP1))
+			Expect(order).To(Equal([]string{osControlPlanePlan}))
+
+			// The node is back: the worker plan follows.
+			replaceNode(nodeCP3, true, testutil.WithVersion(newKubernetes))
+			order = nil
+			_, err = reconciler.Reconcile(ctx, config)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(order).To(Equal([]string{osControlPlanePlan, osWorkerPlan}))
+		})
+
+		It("holds the worker plan back while a control plane node is still cordoned", func() {
+			states["control-plane"] = testComplete
+			replaceNode(nodeCP2, true, testutil.WithVersion(newKubernetes), cordoned)
+
+			status, err := reconciler.Reconcile(ctx, config)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(status.State).To(Equal(lifecyclev1alpha1.UpgradeInProgress))
+			Expect(status.Message).To(ContainSubstring(nodeCP2))
+			Expect(order).To(Equal([]string{osControlPlanePlan}))
+		})
+
+		It("reports the worker plan that exists also when a control plane node goes away later", func() {
+			states["control-plane"] = testComplete
+			wkPlan, err := plan.OSWorkerOnePass(config.ReleaseNamespacedName.Name, config.OS.Image, config.OS.Version, config.ReleaseVersion, newKubernetes, false)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(fakeClient.Create(ctx, wkPlan)).To(Succeed())
+			replaceNode(nodeCP1, true, testutil.WithVersion(newKubernetes), notReady)
+
+			status, err := reconciler.Reconcile(ctx, config)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(status.Message).To(Equal(osWorkerPlan))
+			Expect(order).To(Equal([]string{osControlPlanePlan, osWorkerPlan}))
+		})
+
+		It("does not hold the worker plan back for the Kubernetes version of a control plane node that was not rebooted", func() {
+			// The OS of the control plane nodes was on the target already: their pass changed nothing and the
+			// Kubernetes phase upgrades them. The worker plan must still be created, or the phase never ends.
+			states["control-plane"] = testComplete
+
+			_, err := reconciler.Reconcile(ctx, config)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(order).To(Equal([]string{osControlPlanePlan, osWorkerPlan}))
+		})
 
 		It("looks at the control plane plan first again when a control plane node joins while the workers are upgraded", func() {
 			states["control-plane"] = testComplete

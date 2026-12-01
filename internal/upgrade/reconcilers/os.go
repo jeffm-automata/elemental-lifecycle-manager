@@ -20,8 +20,10 @@ package reconcilers
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -63,7 +65,7 @@ func (r *OSReconciler) Reconcile(ctx context.Context, config *upgrade.Config) (*
 		"release", config.ReleaseNamespacedName.Name)
 
 	// prepare an ordered list of SUC Plans for the different node types of the cluster.
-	plans, onePass, err := r.preparePlans(ctx, config)
+	plans, nodes, onePass, err := r.preparePlans(ctx, config)
 	if err != nil {
 		return nil, fmt.Errorf("preparing OS upgrade plans: %w", err)
 	}
@@ -78,7 +80,20 @@ func (r *OSReconciler) Reconcile(ctx context.Context, config *upgrade.Config) (*
 	}
 
 	// reconcile each plan in the prepared list.
-	for _, p := range plans {
+	for i, p := range plans {
+		// One pass: a worker node takes the Kubernetes version of the release with its reboot, which it may only do
+		// when the control plane is on that version and serves. A completed control plane plan says that the jobs
+		// have ended, not that every control plane node is back, so the worker plan is not created before they are.
+		if onePass && i > 0 {
+			hold, err := r.holdWorkerPlan(ctx, p, nodes)
+			if err != nil {
+				return nil, err
+			}
+			if hold != nil {
+				return hold, nil
+			}
+		}
+
 		result, err := r.sucReconciler.Reconcile(ctx, p)
 		if err != nil {
 			return nil, fmt.Errorf("reconciling OS upgrade plan %q: %w", p.Name, err)
@@ -104,18 +119,58 @@ func (r *OSReconciler) Reconcile(ctx context.Context, config *upgrade.Config) (*
 	}, nil
 }
 
-// preparePlans determines which types of SUC Plans does the cluster need and returns a list of ordered SUC plans ready for reconciliation.
+// holdWorkerPlan returns the status to report instead of creating the given worker plan, or nil when the plan
+// exists already or may be created: all control plane nodes are ready and schedulable.
+//
+// The Kubernetes version of the control plane nodes is not looked at here. A control plane node that was not
+// brought to the version of the release in its pass (its operating system was on the target already, so it was not
+// rebooted) is left to the Kubernetes phase, and the prepare step of the worker plan then stages nothing either.
+func (r *OSReconciler) holdWorkerPlan(ctx context.Context, wkPlan *upgradecattlev1.Plan, nodes []corev1.Node) (*upgrade.PhaseStatus, error) {
+	err := r.Get(ctx, client.ObjectKeyFromObject(wkPlan), &upgradecattlev1.Plan{})
+	if err == nil {
+		// SUC applies a plan that exists whatever is reported here, so its status is what has to be shown.
+		return nil, nil
+	}
+	if !apierrors.IsNotFound(err) {
+		return nil, fmt.Errorf("retrieving worker plan %q: %w", wkPlan.Name, err)
+	}
+
+	var out []string
+	for i := range nodes {
+		node := &nodes[i]
+		if _, isControlPlane := node.Labels[plan.ControlPlaneLabel]; !isControlPlane {
+			continue
+		}
+		if !isNodeReady(node) || node.Spec.Unschedulable {
+			out = append(out, node.Name)
+		}
+	}
+
+	if len(out) == 0 {
+		return nil, nil
+	}
+
+	return &upgrade.PhaseStatus{
+		State: lifecyclev1alpha1.UpgradeInProgress,
+		Message: fmt.Sprintf("Control plane nodes upgraded, waiting for them to be ready and schedulable before worker nodes are upgraded: %s",
+			strings.Join(out, ", ")),
+	}, nil
+}
+
+// preparePlans determines which types of SUC Plans does the cluster need and returns a list of ordered SUC plans ready for reconciliation,
+// together with the nodes of the cluster.
 // Control plane plans are always ordered before worker plans, ensuring that all control-plane nodes are upgraded before any worker upgrade
 // operation starts.
 //
 // With the one pass option, and as long as a node does not run the Kubernetes version of the release, the plans also bring
-// the nodes to that version and the returned flag is set.
-func (r *OSReconciler) preparePlans(ctx context.Context, config *upgrade.Config) ([]*upgradecattlev1.Plan, bool, error) {
+// the nodes to that version and the returned flag is set: the worker plan is then only created when all control plane
+// nodes are back.
+func (r *OSReconciler) preparePlans(ctx context.Context, config *upgrade.Config) ([]*upgradecattlev1.Plan, []corev1.Node, bool, error) {
 	osConfig := config.OS
 
 	allNodes := &corev1.NodeList{}
 	if err := r.List(ctx, allNodes); err != nil {
-		return nil, false, fmt.Errorf("listing cluster nodes: %w", err)
+		return nil, nil, false, fmt.Errorf("listing cluster nodes: %w", err)
 	}
 
 	releaseName := config.ReleaseNamespacedName.Name
@@ -129,7 +184,7 @@ func (r *OSReconciler) preparePlans(ctx context.Context, config *upgrade.Config)
 		cpPlan, err = plan.OSControlPlane(releaseName, osConfig.Image, osConfig.Version, config.ReleaseVersion, osConfig.DrainOpts.ControlPlane)
 	}
 	if err != nil {
-		return nil, false, fmt.Errorf("generating OS control-plane plan: %w", err)
+		return nil, nil, false, fmt.Errorf("generating OS control-plane plan: %w", err)
 	}
 
 	planList := []*upgradecattlev1.Plan{cpPlan}
@@ -142,12 +197,12 @@ func (r *OSReconciler) preparePlans(ctx context.Context, config *upgrade.Config)
 			wkPlan, err = plan.OSWorker(releaseName, osConfig.Image, osConfig.Version, config.ReleaseVersion, osConfig.DrainOpts.Worker)
 		}
 		if err != nil {
-			return nil, false, fmt.Errorf("generating OS worker plan: %w", err)
+			return nil, nil, false, fmt.Errorf("generating OS worker plan: %w", err)
 		}
 		planList = append(planList, wkPlan)
 	}
 
-	return planList, onePass, nil
+	return planList, allNodes.Items, onePass, nil
 }
 
 // onePassRequired reports whether the OS plans also have to bring the nodes to the Kubernetes version of the release.

@@ -28,6 +28,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 var _ = Describe("Reason of a failed Helm job", func() {
@@ -68,7 +69,7 @@ var _ = Describe("Reason of a failed Helm job", func() {
 
 		job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "helm-install-chart", Namespace: namespace}}
 
-		pod := func(name, jobName string, phase corev1.PodPhase, age time.Duration) *corev1.Pod {
+		pod := func(name, jobName string, phase corev1.PodPhase, age time.Duration, statuses ...corev1.ContainerStatus) *corev1.Pod {
 			return &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:              name,
@@ -76,50 +77,91 @@ var _ = Describe("Reason of a failed Helm job", func() {
 					Labels:            map[string]string{batchv1.JobNameLabel: jobName},
 					CreationTimestamp: metav1.NewTime(time.Now().Add(-age)),
 				},
-				Status: corev1.PodStatus{Phase: phase},
+				Status: corev1.PodStatus{Phase: phase, ContainerStatuses: statuses},
 			}
 		}
 
-		It("returns nothing when the Job has no failed pod", func() {
+		// restarted is the status of a container that was restarted the given number of times after it ended with the exit code.
+		restarted := func(times int32, exitCode int32) corev1.ContainerStatus {
+			return corev1.ContainerStatus{
+				Name:                 "helm",
+				RestartCount:         times,
+				LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: exitCode}},
+				State:                corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+			}
+		}
+
+		logRequests := func(clientset *fake.Clientset) []*corev1.PodLogOptions {
+			var requests []*corev1.PodLogOptions
+			for _, action := range clientset.Actions() {
+				if action.GetSubresource() == "log" {
+					requests = append(requests, action.(k8stesting.GenericAction).GetValue().(*corev1.PodLogOptions))
+				}
+			}
+			return requests
+		}
+
+		It("counts nothing and reads no log when no attempt of the Job has failed", func() {
 			clientset := fake.NewClientset(
 				pod("running", job.Name, corev1.PodRunning, time.Minute),
+				pod("restarted-after-success", job.Name, corev1.PodRunning, time.Minute, restarted(2, 0)),
 				pod("failed-of-another-job", "helm-install-other", corev1.PodFailed, time.Minute),
 			)
 
-			Expect(NewJobFailuresFor(clientset).Read(context.Background(), job)).To(BeEmpty())
-			for _, action := range clientset.Actions() {
-				Expect(action.GetSubresource()).NotTo(Equal("log"))
-			}
+			attempts, reason := NewJobFailuresFor(clientset).Read(context.Background(), job)
+
+			Expect(attempts).To(BeZero())
+			Expect(reason).To(BeEmpty())
+			Expect(logRequests(clientset)).To(BeEmpty())
 		})
 
-		It("reads the log of the newest failed pod of the Job", func() {
+		It("counts the restarts of the container of a running pod, as the pods of the Helm Controller fail, and reads the log of the container before the restart", func() {
+			clientset := fake.NewClientset(pod("crash-loop", job.Name, corev1.PodRunning, time.Minute, restarted(4, 1)))
+
+			attempts, _ := NewJobFailuresFor(clientset).Read(context.Background(), job)
+
+			Expect(attempts).To(Equal(int32(4)))
+			requests := logRequests(clientset)
+			Expect(requests).To(HaveLen(1))
+			Expect(requests[0].Previous).To(BeTrue())
+		})
+
+		It("counts failed pods, and reads the log of the newest of them", func() {
 			clientset := fake.NewClientset(
 				pod("older", job.Name, corev1.PodFailed, 5*time.Minute),
 				pod("newest", job.Name, corev1.PodFailed, time.Minute),
 				pod("running", job.Name, corev1.PodRunning, time.Second),
 			)
 
-			// The fake client answers every log request with the text "fake logs", which has no error of Helm.
-			Expect(NewJobFailuresFor(clientset).Read(context.Background(), job)).To(BeEmpty())
+			attempts, _ := NewJobFailuresFor(clientset).Read(context.Background(), job)
 
-			logRequests := 0
-			for _, action := range clientset.Actions() {
-				if action.GetSubresource() == "log" {
-					logRequests++
-				}
-			}
-			Expect(logRequests).To(Equal(1))
+			Expect(attempts).To(Equal(int32(2)))
+			requests := logRequests(clientset)
+			Expect(requests).To(HaveLen(1))
+			Expect(requests[0].Previous).To(BeFalse())
 
 			pods, err := clientset.CoreV1().Pods(namespace).List(context.Background(), metav1.ListOptions{})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(newestFailedPod(pods.Items).Name).To(Equal("newest"))
 		})
 
+		It("counts a container that has just ended with an error together with its restarts", func() {
+			status := restarted(2, 1)
+			status.State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}}
+
+			Expect(failedAttempts(pod("p", job.Name, corev1.PodRunning, time.Minute, status))).To(Equal(int32(3)))
+		})
+
 		It("returns nothing without a client or a Job", func() {
 			var none *JobFailures
 
-			Expect(none.Read(context.Background(), job)).To(BeEmpty())
-			Expect(NewJobFailuresFor(fake.NewClientset()).Read(context.Background(), nil)).To(BeEmpty())
+			attempts, reason := none.Read(context.Background(), job)
+			Expect(attempts).To(BeZero())
+			Expect(reason).To(BeEmpty())
+
+			attempts, reason = NewJobFailuresFor(fake.NewClientset()).Read(context.Background(), nil)
+			Expect(attempts).To(BeZero())
+			Expect(reason).To(BeEmpty())
 		})
 	})
 })

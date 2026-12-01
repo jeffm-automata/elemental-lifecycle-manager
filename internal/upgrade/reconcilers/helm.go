@@ -50,8 +50,9 @@ const (
 	HelmChartNamespace = "kube-system"
 
 	// componentsOnlyFailedAttempts is the number of failed attempts of a chart's Job after which a change of
-	// the chart configuration alone is reported as failed. The Helm Controller retries such a Job up to a
-	// thousand times, and the Release could not be edited while it does.
+	// the chart configuration alone is reported as failed. The Helm Controller retries such a Job without an
+	// end that matters (its pod restarts the container in place; the Job's own limit is a thousand pods), and
+	// the Release could not be edited while it does.
 	componentsOnlyFailedAttempts = 2
 
 	// previousJobAnnotation holds the UID of the Job the Helm Controller ran for the previous HelmChart spec.
@@ -67,8 +68,9 @@ type chartUpgradeResult struct {
 	detail string
 }
 
-// JobFailureReader returns what the failed attempts of a Job reported, or an empty text.
-type JobFailureReader func(ctx context.Context, job *batchv1.Job) string
+// JobFailureReader returns how many attempts of a Job have failed, restarts of its container in place included,
+// and what the newest of them reported (an empty text when that is not known).
+type JobFailureReader func(ctx context.Context, job *batchv1.Job) (attempts int32, reason string)
 
 // HelmReconciler reconciles HelmChart resources for Helm chart deployments.
 type HelmReconciler struct {
@@ -511,28 +513,36 @@ func (r *HelmReconciler) evaluateHelmChartJobStatus(ctx context.Context, chart *
 	})
 
 	if idx == -1 {
-		if r.componentsOnly && job.Status.Failed >= componentsOnlyFailedAttempts {
-			// The Job is still retried, and is looked at again: when it succeeds after all, so does the chart.
-			detail := fmt.Sprintf("%d attempts of the Helm job have failed", job.Status.Failed)
-			if reason := r.jobFailure(ctx, job); reason != "" {
-				detail += ": " + reason
-			}
-			return helm.ChartStateFailed, detail, nil
+		if !r.componentsOnly {
+			return helm.ChartStateInProgress, "", nil
 		}
-		return helm.ChartStateInProgress, "", nil
+
+		attempts, reason := r.jobFailure(ctx, job)
+		attempts = max(attempts, job.Status.Failed)
+		if attempts < componentsOnlyFailedAttempts {
+			return helm.ChartStateInProgress, "", nil
+		}
+
+		// The Job is still retried, and is looked at again: when it succeeds after all, so does the chart.
+		detail := fmt.Sprintf("%d attempts of the Helm job have failed", attempts)
+		if reason != "" {
+			detail += ": " + reason
+		}
+		return helm.ChartStateFailed, detail, nil
 	}
 
 	if job.Status.Conditions[idx].Type == batchv1.JobComplete {
 		return helm.ChartStateSucceeded, "", nil
 	}
 
-	return helm.ChartStateFailed, r.jobFailure(ctx, job), nil
+	_, reason := r.jobFailure(ctx, job)
+	return helm.ChartStateFailed, reason, nil
 }
 
-// jobFailure returns what the failed attempts of the given Job reported, if that can be read.
-func (r *HelmReconciler) jobFailure(ctx context.Context, job *batchv1.Job) string {
+// jobFailure returns the failed attempts of the given Job and what the newest reported, as far as that can be read.
+func (r *HelmReconciler) jobFailure(ctx context.Context, job *batchv1.Job) (int32, string) {
 	if r.JobFailure == nil {
-		return ""
+		return 0, ""
 	}
 	return r.JobFailure(ctx, job)
 }

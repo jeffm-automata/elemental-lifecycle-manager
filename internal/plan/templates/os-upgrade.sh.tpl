@@ -64,6 +64,16 @@ install_staged_kubernetes() {
         done
     fi
 
+    # The staged binary takes the SELinux label of the binary it replaces, as that binary is labelled now: the OS upgrade
+    # that has just ended may have relabelled the Kubernetes directory, and it labels the staged file by its own name, as
+    # an ordinary program. Without this the node would start rke2 outside the domain that the policy has for it.
+    if [ -e "$HOST/sys/fs/selinux/enforce" ]; then
+        if ! chcon --reference="$TARGET_BIN" "$STAGED"; then
+            echo "ERROR: the staged Kubernetes binary could not be given the SELinux label of $STAGED_BIN. The node is not rebooted."
+            return 1
+        fi
+    fi
+
     # The binary that is replaced stays on the node: the operating system snapshots do not contain it.
     if ! ln -f "$TARGET_BIN" "$TARGET_BIN.elemental-previous"; then
         echo "ERROR: the Kubernetes binary $STAGED_BIN could not be kept as $STAGED_BIN.elemental-previous. The node is not rebooted."

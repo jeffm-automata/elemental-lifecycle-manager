@@ -314,6 +314,56 @@ var _ = Describe("OS plans that upgrade Kubernetes in the same pass", func() {
 			Expect(out).To(ContainSubstring("Kubernetes v1.37.2+rke2r1 is installed"))
 		})
 
+		// Seen in the lab (the proof of 1.37.2-30.1-e3p.6): the OS upgrade labels the files of the Kubernetes directory by
+		// their names, the staged file as an ordinary program, and rke2 then ran outside its SELinux domain on every node.
+		Context("on a node with SELinux", func() {
+			var host, calls string
+
+			// A chcon that records its call and the binary that was in place when it ran.
+			fakeChcon := func(exit int) string {
+				dir := GinkgoT().TempDir()
+				script := fmt.Sprintf("#!/bin/sh\nprintf '%%s' \"$*\" > %q\ncat %q > %q\nexit %d\n",
+					filepath.Join(calls, "chcon"), filepath.Join(host, binPath), filepath.Join(calls, "binary-at-chcon"), exit)
+				Expect(os.WriteFile(filepath.Join(dir, "chcon"), []byte(script), 0o755)).To(Succeed())
+				return dir
+			}
+
+			BeforeEach(func() {
+				host = newHost("")
+				calls = GinkgoT().TempDir()
+				Expect(os.MkdirAll(filepath.Join(host, "sys", "fs", "selinux"), 0o755)).To(Succeed())
+				Expect(os.WriteFile(filepath.Join(host, "sys", "fs", "selinux", "enforce"), []byte("1"), 0o444)).To(Succeed())
+				out, err := runStage(host, newBinary, false, "")
+				Expect(err).ToNot(HaveOccurred(), out)
+			})
+
+			It("gives the staged binary the label of the binary it replaces, after the OS upgrade and before it is put in place", func() {
+				GinkgoT().Setenv("PATH", fakeChcon(0)+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+				out, upgraded, rebooted, err := runUpgrade(host, false)
+				Expect(endedByReboot(err)).To(BeTrue(), out)
+				Expect(upgraded).To(BeTrue())
+				Expect(rebooted).To(BeTrue())
+
+				Expect(read(filepath.Join(calls, "chcon"))).To(Equal(
+					"--reference=" + filepath.Join(host, binPath) + " " + filepath.Join(host, binPath+".elemental-staged")))
+				Expect(read(filepath.Join(calls, "binary-at-chcon"))).To(Equal(oldBinary))
+				Expect(read(filepath.Join(host, binPath))).To(Equal(newBinary))
+			})
+
+			It("does not put the binary in place and does not reboot when the label cannot be set", func() {
+				GinkgoT().Setenv("PATH", fakeChcon(1)+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+				out, _, rebooted, err := runUpgrade(host, false)
+				Expect(err).To(HaveOccurred(), out)
+				Expect(endedByReboot(err)).To(BeFalse())
+				Expect(rebooted).To(BeFalse())
+				Expect(out).To(ContainSubstring("could not be given the SELinux label"))
+				Expect(read(filepath.Join(host, binPath))).To(Equal(oldBinary))
+				Expect(filepath.Join(host, binPath+".elemental-staged")).ToNot(BeAnExistingFile())
+			})
+		})
+
 		It("reboots a node on which nothing is staged without touching its Kubernetes binary", func() {
 			host := newHost("")
 			out, upgraded, rebooted, err := runUpgrade(host, false)

@@ -392,6 +392,16 @@ func (r *HelmReconciler) updateHelmChart(ctx context.Context, chartConfig *upgra
 		// A configuration that the chart does not accept must not take the chart away: the upgrade is tried
 		// again when the configuration changes.
 		existing.Spec.FailurePolicy = helmv1.FailurePolicyRetry
+
+		err := r.Update(ctx, existing)
+		if !apierrors.IsInvalid(err) {
+			return err
+		}
+
+		// A Helm Controller that does not know the policy yet: the chart keeps the default.
+		log.FromContext(ctx).Info("The HelmChart resource was not accepted with the failure policy retry, updating it without",
+			"chart", chart.GetName(), "error", err.Error())
+		existing.Spec.FailurePolicy = ""
 	}
 
 	return r.Update(ctx, existing)

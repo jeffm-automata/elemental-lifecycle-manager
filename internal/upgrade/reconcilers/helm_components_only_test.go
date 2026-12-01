@@ -34,6 +34,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 // The version of a Release is applied and the Release is edited: only the configuration of its charts can differ.
@@ -179,6 +181,32 @@ var _ = Describe("HelmReconciler, for a change of the component configuration al
 
 		Expect(err).NotTo(HaveOccurred())
 		Expect(get(changedChart).Spec.FailurePolicy).To(Equal(helmv1.FailurePolicyAbort))
+	})
+
+	It("updates the chart without the failure policy when the cluster does not accept that policy", func() {
+		helmChart := testutil.NewTestHelmChartCR(changedChart, reconcilers.HelmChartNamespace, testChartVersion)
+		refused := 0
+		strictClient := fake.NewClientBuilder().WithScheme(testutil.NewTestScheme()).WithObjects(helmChart).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					if hc, ok := obj.(*helmv1.HelmChart); ok && hc.Spec.FailurePolicy == helmv1.FailurePolicyRetry {
+						refused++
+						return apierrors.NewInvalid(helmv1.SchemeGroupVersion.WithKind("HelmChart").GroupKind(), hc.Name, nil)
+					}
+					return c.Update(ctx, obj, opts...)
+				},
+			}).Build()
+
+		status, err := reconcilers.NewStandardHelmReconciler(strictClient, mockHelm).Reconcile(ctx, componentsOnly(`{"replicaCount":2}`))
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(status.State).To(Equal(lifecyclev1alpha1.UpgradeInProgress))
+		Expect(refused).To(Equal(1))
+
+		updated := &helmv1.HelmChart{}
+		Expect(strictClient.Get(ctx, types.NamespacedName{Name: changedChart, Namespace: reconcilers.HelmChartNamespace}, updated)).To(Succeed())
+		Expect(updated.Spec.Values.Raw).To(MatchJSON(`{"replicaCount":2}`))
+		Expect(updated.Spec.FailurePolicy).To(BeEmpty())
 	})
 
 	It("does not set a failure policy when a chart is upgraded with a release", func() {

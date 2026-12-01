@@ -387,10 +387,11 @@ func (r *HelmReconciler) updateHelmChart(ctx context.Context, chartConfig *upgra
 		return fmt.Errorf("resolving HelmChart values: %w", err)
 	}
 
-	if r.componentsOnly && existing.Spec.FailurePolicy == "" {
+	if r.componentsOnly && retryInsteadOf(existing.Spec.FailurePolicy) {
 		// The default of the Helm Controller uninstalls a chart whose upgrade has failed and installs it again.
 		// A configuration that the chart does not accept must not take the chart away: the upgrade is tried
 		// again when the configuration changes.
+		previous := existing.Spec.FailurePolicy
 		existing.Spec.FailurePolicy = helmv1.FailurePolicyRetry
 
 		err := r.Update(ctx, existing)
@@ -398,13 +399,21 @@ func (r *HelmReconciler) updateHelmChart(ctx context.Context, chartConfig *upgra
 			return err
 		}
 
-		// A Helm Controller that does not know the policy yet: the chart keeps the default.
+		// A Helm Controller that does not know the policy yet: the chart keeps the policy it has.
 		log.FromContext(ctx).Info("The HelmChart resource was not accepted with the failure policy retry, updating it without",
 			"chart", chart.GetName(), "error", err.Error())
-		existing.Spec.FailurePolicy = ""
+		existing.Spec.FailurePolicy = previous
 	}
 
 	return r.Update(ctx, existing)
+}
+
+// retryInsteadOf reports whether a chart with the given failure policy gets the policy "retry" when its
+// configuration alone is changed. That is so for no policy and for "reinstall": the schema of the HelmChart
+// resource fills in "reinstall" when nothing is stated, so a stated "reinstall" can not be told from the default.
+// "abort" is always a choice and is kept.
+func retryInsteadOf(policy helmv1.FailurePolicy) bool {
+	return policy == "" || policy == helmv1.FailurePolicyReinstall
 }
 
 // buildHelmChart creates a HelmChart resource from the manifest chart definition.

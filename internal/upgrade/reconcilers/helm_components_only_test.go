@@ -172,7 +172,18 @@ var _ = Describe("HelmReconciler, for a change of the component configuration al
 		Expect(get(otherChart).Spec.FailurePolicy).To(BeEmpty())
 	})
 
-	It("keeps a failure policy that the HelmChart resource has already", func() {
+	It("replaces the failure policy reinstall, which the schema of the HelmChart resource fills in when none is stated", func() {
+		helmChart := installed(changedChart, testChartVersion, changedJob)
+		helmChart.Spec.FailurePolicy = helmv1.FailurePolicyReinstall
+		Expect(fakeClient.Update(ctx, helmChart)).To(Succeed())
+
+		_, err := reconciler.Reconcile(ctx, componentsOnly(`{"replicaCount":2}`))
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(get(changedChart).Spec.FailurePolicy).To(Equal(helmv1.FailurePolicyRetry))
+	})
+
+	It("keeps the failure policy abort, which is always a choice", func() {
 		helmChart := installed(changedChart, testChartVersion, changedJob)
 		helmChart.Spec.FailurePolicy = helmv1.FailurePolicyAbort
 		Expect(fakeClient.Update(ctx, helmChart)).To(Succeed())
@@ -185,6 +196,7 @@ var _ = Describe("HelmReconciler, for a change of the component configuration al
 
 	It("updates the chart without the failure policy when the cluster does not accept that policy", func() {
 		helmChart := testutil.NewTestHelmChartCR(changedChart, reconcilers.HelmChartNamespace, testChartVersion)
+		helmChart.Spec.FailurePolicy = helmv1.FailurePolicyReinstall
 		refused := 0
 		strictClient := fake.NewClientBuilder().WithScheme(testutil.NewTestScheme()).WithObjects(helmChart).
 			WithInterceptorFuncs(interceptor.Funcs{
@@ -206,7 +218,7 @@ var _ = Describe("HelmReconciler, for a change of the component configuration al
 		updated := &helmv1.HelmChart{}
 		Expect(strictClient.Get(ctx, types.NamespacedName{Name: changedChart, Namespace: reconcilers.HelmChartNamespace}, updated)).To(Succeed())
 		Expect(updated.Spec.Values.Raw).To(MatchJSON(`{"replicaCount":2}`))
-		Expect(updated.Spec.FailurePolicy).To(BeEmpty())
+		Expect(updated.Spec.FailurePolicy).To(Equal(helmv1.FailurePolicyReinstall))
 	})
 
 	It("does not set a failure policy when a chart is upgraded with a release", func() {

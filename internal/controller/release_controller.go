@@ -22,10 +22,12 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/suse/elemental/v3/pkg/manifest/api"
 	"go.yaml.in/yaml/v3"
+	batchv1 "k8s.io/api/batch/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -40,6 +42,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	helmv1 "github.com/k3s-io/helm-controller/pkg/apis/helm.cattle.io/v1"
+	upgradeapi "github.com/rancher/system-upgrade-controller/pkg/apis/upgrade.cattle.io"
 	upgradecattlev1 "github.com/rancher/system-upgrade-controller/pkg/apis/upgrade.cattle.io/v1"
 	lifecyclev1alpha1 "github.com/suse/elemental-lifecycle-manager/api/v1alpha1"
 	"github.com/suse/elemental-lifecycle-manager/internal/helm"
@@ -170,6 +173,22 @@ func (r *ReleaseReconciler) reconcileNormal(ctx context.Context, release *lifecy
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, fmt.Errorf("parsing upgrade config: %w", err)
+	}
+
+	if r.OnePassUpgrade {
+		// Plans of another version of this Release may still be at work on a node: the Release was changed while
+		// it was applied, or a node that joined later is being brought to the version before. Their nodes are
+		// cordoned, and deleting such a plan would leave them so. Nothing of this version starts beside them.
+		waiting, err := r.settleSupersededPlans(ctx, release.Name, config.ReleaseVersion)
+		if err != nil {
+			return ctrl.Result{}, fmt.Errorf("handling plans of other versions: %w", err)
+		}
+		if waiting != "" {
+			logger.Info("Waiting for plans of another version", "plans", waiting)
+			setCondition(release, lifecyclev1alpha1.ConditionApplied, metav1.ConditionFalse,
+				lifecyclev1alpha1.UpgradeInProgress, waiting)
+			return ctrl.Result{RequeueAfter: requeueInterval}, nil
+		}
 	}
 
 	// Clean up plans from previous versions before creating new ones
@@ -546,6 +565,98 @@ func (r *ReleaseReconciler) cleanupOldVersionPlans(ctx context.Context, releaseN
 	}
 
 	return errors.Join(deleteErrs...)
+}
+
+// settleSupersededPlans looks at the SUC Plans of the given Release that belong to another version than the target.
+//
+// A plan that is at work on a node is left alone and reported in the returned message: the upgrade to the target
+// version must wait for it, because its node is cordoned, and a second plan beside it could take another control plane
+// node out at the same time. A plan that is not at work (completed, never started, or failed with no job left
+// running) is deleted, so that it does not start on another node while the target version is applied.
+func (r *ReleaseReconciler) settleSupersededPlans(ctx context.Context, releaseName, targetVersion string) (string, error) {
+	planList := &upgradecattlev1.PlanList{}
+	if err := r.List(ctx, planList,
+		client.InNamespace(plan.Namespace),
+		client.MatchingLabels{lifecyclev1alpha1.ReleaseNameLabel: releaseName},
+	); err != nil {
+		return "", fmt.Errorf("listing plans: %w", err)
+	}
+
+	target := lifecyclev1alpha1.SanitizeVersion(targetVersion)
+
+	var busy []string
+	var idle []*upgradecattlev1.Plan
+	for i := range planList.Items {
+		p := &planList.Items[i]
+		if p.Labels[lifecyclev1alpha1.ReleaseVersionLabel] == target {
+			continue
+		}
+
+		applying, err := r.planAtWork(ctx, p)
+		if err != nil {
+			return "", err
+		}
+
+		if applying {
+			busy = append(busy, fmt.Sprintf("%s on %s", p.Name, strings.Join(p.Status.Applying, ", ")))
+		} else {
+			idle = append(idle, p)
+		}
+	}
+
+	var deleteErrs []error
+	for _, p := range idle {
+		log.FromContext(ctx).Info("Deleting plan of another version", "name", p.Name,
+			"version", p.Labels[lifecyclev1alpha1.ReleaseVersionLabel])
+		if err := r.Delete(ctx, p); client.IgnoreNotFound(err) != nil {
+			deleteErrs = append(deleteErrs, fmt.Errorf("deleting plan %s: %w", p.Name, err))
+		}
+	}
+	if err := errors.Join(deleteErrs...); err != nil {
+		return "", err
+	}
+
+	if len(busy) == 0 {
+		return "", nil
+	}
+
+	slices.Sort(busy)
+	return "Waiting for plans of another version to finish on their nodes: " + strings.Join(busy, "; "), nil
+}
+
+// planAtWork reports whether SUC is applying the given plan on a node at the moment.
+func (r *ReleaseReconciler) planAtWork(ctx context.Context, p *upgradecattlev1.Plan) (bool, error) {
+	if len(p.Status.Applying) == 0 {
+		return false, nil
+	}
+
+	jobs := &batchv1.JobList{}
+	if err := r.List(ctx, jobs, client.InNamespace(p.Namespace), client.MatchingLabels{upgradeapi.LabelPlan: p.Name}); err != nil {
+		return false, fmt.Errorf("listing jobs of plan %s: %w", p.Name, err)
+	}
+
+	for i := range jobs.Items {
+		finished := false
+		for _, cond := range jobs.Items[i].Status.Conditions {
+			if (cond.Type == batchv1.JobFailed || cond.Type == batchv1.JobComplete) && cond.Status == corev1.ConditionTrue {
+				finished = true
+			}
+		}
+		if !finished {
+			return true, nil
+		}
+	}
+
+	// SUC keeps the node of a failed job in the list of nodes that the plan is applied on and starts no other
+	// job for it. Such a plan does nothing any more.
+	for _, cond := range p.Status.Conditions {
+		if cond.Type == string(upgradecattlev1.PlanComplete) && cond.Status == corev1.ConditionFalse && cond.Reason == "JobFailed" {
+			return false, nil
+		}
+	}
+
+	// No job is running and none has failed: SUC is about to create the job, or to record its result.
+	return true, nil
 }
 
 // mapPlanToRelease maps SUC Plan events to Release reconcile requests.

@@ -82,6 +82,7 @@ Since the `elemental-lifecycle-manager-crds` chart does not expose any configura
 | `metrics.service.type`                       | "ClusterIP"                                                     | `string` - Overrides the default service type for the LCM metrics Service. |
 | `nameOverride`                               | ""                                                              | `string` - Sets the base name used in LCM resource names. |
 | `nodeSelector`                               | {}                                                              | `map` - Adds node selector constraints for scheduling the LCM Pod. |
+| `onePassUpgrade`                             | false                                                           | `bool` - Upgrades the operating system and Kubernetes of a node in one pass, so that each node is drained and rebooted once. See [One pass per node](workflow.md#one-pass-per-node-optional). |
 | `podAnnotations`                             | {}                                                              | `map` - Adds annotations to the LCM Pod. |
 | `podLabels`                                  | {}                                                              | `map` - Adds labels to the LCM Pod. |
 | `podSecurityContext.runAsNonRoot`            | true                                                            | `bool` - Overrides whether the LCM Pod runs as a non-root user. |

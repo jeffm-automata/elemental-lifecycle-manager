@@ -38,7 +38,7 @@ const (
 	jobFailureMaxLength = 600
 )
 
-// JobFailures reads why the attempts of a Helm job have failed, from the log of its newest failed pod.
+// JobFailures reads how often and why the attempts of a Helm job have failed, from the pods of the job.
 type JobFailures struct {
 	clientset kubernetes.Interface
 }
@@ -63,12 +63,15 @@ func NewJobFailuresFor(clientset kubernetes.Interface) *JobFailures {
 	return &JobFailures{clientset: clientset}
 }
 
-// Read returns the error that Helm reported in the newest failed pod of the given Job. It returns an empty
-// text when there is no such pod or when it can not be read: the reason of a failure is a help, and reading
-// it must never fail the reconciliation.
-func (j *JobFailures) Read(ctx context.Context, job *batchv1.Job) string {
+// Read returns how many attempts of the given Job have failed and the error that Helm reported in the newest of
+// them. An attempt is a pod of the Job that failed, or a restart of a container in a pod of the Job after a
+// non-zero exit: the pods of the Helm Controller's jobs restart their container in place (restart policy
+// OnFailure), so the Job itself counts no failure while Helm fails again and again. It returns zero and an
+// empty text when the pods can not be read: the reason of a failure is a help, and reading it must never fail
+// the reconciliation.
+func (j *JobFailures) Read(ctx context.Context, job *batchv1.Job) (int32, string) {
 	if j == nil || j.clientset == nil || job == nil {
-		return ""
+		return 0, ""
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, jobFailureTimeout)
@@ -78,31 +81,68 @@ func (j *JobFailures) Read(ctx context.Context, job *batchv1.Job) string {
 		LabelSelector: batchv1.JobNameLabel + "=" + job.Name,
 	})
 	if err != nil {
-		return ""
+		return 0, ""
+	}
+
+	var attempts int32
+	for i := range pods.Items {
+		attempts += failedAttempts(&pods.Items[i])
 	}
 
 	newest := newestFailedPod(pods.Items)
 	if newest == nil {
-		return ""
+		return attempts, ""
 	}
 
-	raw, err := j.clientset.CoreV1().Pods(newest.Namespace).GetLogs(newest.Name, &corev1.PodLogOptions{
+	// The log of the attempt that failed last: that of the container before the restart, when there was one.
+	options := &corev1.PodLogOptions{
 		TailLines:  ptr.To(int64(60)),
 		LimitBytes: ptr.To(int64(32 * 1024)),
-	}).DoRaw(ctx)
-	if err != nil {
-		return ""
+		Previous:   newest.Status.Phase != corev1.PodFailed && restartedAfterFailure(newest),
 	}
 
-	return FailureFromLog(string(raw))
+	raw, err := j.clientset.CoreV1().Pods(newest.Namespace).GetLogs(newest.Name, options).DoRaw(ctx)
+	if err != nil {
+		return attempts, ""
+	}
+
+	return attempts, FailureFromLog(string(raw))
 }
 
-// newestFailedPod returns the failed pod that was created last, or nil when no pod has failed.
+// failedAttempts returns the number of failed attempts that the given pod of a Job stands for.
+func failedAttempts(pod *corev1.Pod) int32 {
+	var attempts int32
+	for _, status := range pod.Status.ContainerStatuses {
+		if last := status.LastTerminationState.Terminated; last != nil && last.ExitCode != 0 {
+			attempts += status.RestartCount
+		}
+		if now := status.State.Terminated; now != nil && now.ExitCode != 0 {
+			attempts++
+		}
+	}
+
+	if attempts == 0 && pod.Status.Phase == corev1.PodFailed {
+		attempts = 1
+	}
+	return attempts
+}
+
+// restartedAfterFailure reports whether a container of the pod was restarted after it ended with an error.
+func restartedAfterFailure(pod *corev1.Pod) bool {
+	for _, status := range pod.Status.ContainerStatuses {
+		if last := status.LastTerminationState.Terminated; last != nil && last.ExitCode != 0 && status.RestartCount > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// newestFailedPod returns the pod with a failed attempt that was created last, or nil when no pod has one.
 func newestFailedPod(pods []corev1.Pod) *corev1.Pod {
 	var newest *corev1.Pod
 	for i := range pods {
 		pod := &pods[i]
-		if pod.Status.Phase != corev1.PodFailed {
+		if failedAttempts(pod) == 0 {
 			continue
 		}
 		if newest == nil || newest.CreationTimestamp.Before(&pod.CreationTimestamp) {

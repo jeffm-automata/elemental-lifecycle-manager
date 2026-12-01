@@ -244,9 +244,9 @@ var _ = Describe("HelmReconciler, for a change of the component configuration al
 			_, err := reconciler.Reconcile(ctx, config)
 			Expect(err).NotTo(HaveOccurred())
 
-			reconciler.JobFailure = func(_ context.Context, job *batchv1.Job) string {
+			reconciler.JobFailure = func(_ context.Context, job *batchv1.Job) (int32, string) {
 				Expect(job.Name).To(Equal(changedJob))
-				return "Error: UPGRADE FAILED: values don't meet the specifications of the schema"
+				return 0, "Error: UPGRADE FAILED: values don't meet the specifications of the schema"
 			}
 		})
 
@@ -259,6 +259,30 @@ var _ = Describe("HelmReconciler, for a change of the component configuration al
 			Expect(status.State).To(Equal(lifecyclev1alpha1.UpgradeFailed))
 			Expect(status.Message).To(Equal("Chart changed upgrade failed: 2 attempts of the Helm job have failed: " +
 				"Error: UPGRADE FAILED: values don't meet the specifications of the schema"))
+		})
+
+		It("counts the restarts of the Job's container: the Helm Controller's pods restart it in place and the Job counts no failure", func() {
+			replaceJob(changedJob, batchv1.JobStatus{Active: 1})
+			reconciler.JobFailure = func(context.Context, *batchv1.Job) (int32, string) {
+				return 4, "Error: UPGRADE FAILED: values don't meet the specifications of the schema"
+			}
+
+			status, err := reconciler.Reconcile(ctx, config)
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(status.State).To(Equal(lifecyclev1alpha1.UpgradeFailed))
+			Expect(status.Message).To(Equal("Chart changed upgrade failed: 4 attempts of the Helm job have failed: " +
+				"Error: UPGRADE FAILED: values don't meet the specifications of the schema"))
+		})
+
+		It("waits while the Job's container has restarted once", func() {
+			replaceJob(changedJob, batchv1.JobStatus{Active: 1})
+			reconciler.JobFailure = func(context.Context, *batchv1.Job) (int32, string) { return 1, "Error: once" }
+
+			status, err := reconciler.Reconcile(ctx, config)
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(status.State).To(Equal(lifecyclev1alpha1.UpgradeInProgress))
 		})
 
 		It("reports the failure without a reason when the reason can not be read", func() {
@@ -324,6 +348,7 @@ var _ = Describe("HelmReconciler, for a change of the component configuration al
 
 		It("keeps waiting for a Job with failed attempts when a chart is upgraded with a release", func() {
 			replaceJob(changedJob, batchv1.JobStatus{Failed: 5, Active: 1})
+			reconciler.JobFailure = func(context.Context, *batchv1.Job) (int32, string) { return 9, "Error: again" }
 			config.ComponentsOnly = false
 
 			status, err := reconciler.Reconcile(ctx, config)
@@ -340,7 +365,7 @@ var _ = Describe("HelmReconciler, for a change of the component configuration al
 		job := testutil.NewTestJob(changedJob, reconcilers.HelmChartNamespace, false)
 		job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}
 		Expect(fakeClient.Create(ctx, job)).To(Succeed())
-		reconciler.JobFailure = func(context.Context, *batchv1.Job) string { return "Error: chart not found" }
+		reconciler.JobFailure = func(context.Context, *batchv1.Job) (int32, string) { return 6, "Error: chart not found" }
 
 		config := componentsOnly("")
 		config.ComponentsOnly = false

@@ -19,6 +19,7 @@ package plan
 
 import (
 	"fmt"
+	"strings"
 
 	upgradecattlev1 "github.com/rancher/system-upgrade-controller/pkg/apis/upgrade.cattle.io/v1"
 	lifecyclev1alpha1 "github.com/suse/elemental-lifecycle-manager/api/v1alpha1"
@@ -30,6 +31,12 @@ const (
 	kubernetesWorkerBaseName       = "elemental-kubernetes-worker"
 	rke2UpgradeImage               = "rancher/rke2-upgrade"
 )
+
+// KubernetesUpgradeImage returns the image, with its tag, that the upgrade container of the Kubernetes plans runs for the
+// given Kubernetes version. SUC derives the tag from the plan version in the same way: a '+' is not valid in a tag.
+func KubernetesUpgradeImage(k8sVersion string) string {
+	return fmt.Sprintf("%s:%s", rke2UpgradeImage, strings.ReplaceAll(k8sVersion, "+", "-"))
+}
 
 // kubernetesControlPlaneName returns the full plan name for the given version.
 func kubernetesControlPlaneName(version string) string {

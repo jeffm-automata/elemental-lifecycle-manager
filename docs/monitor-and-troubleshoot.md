@@ -100,3 +100,5 @@ If this phase fails or stops progressing, inspect the following resources:
 |-------------------------------|---------------------------|-------------|-------------|
 | Helm Chart Pod                | `kube-system`             | `helm-install-<chart-name>` | Inspect the Pod logs for Helm chart errors. |
 | LCM Pod                       | LCM namespace             | LCM Pod name | Inspect LCM's logs for Helm chart upgrade reconciliation errors. |
+
+When the job of a chart has failed, the message of the condition ends with the last error that Helm printed in the log of the job's newest failed Pod, if LCM could read it. After a change of the component configuration alone (the OS and Kubernetes conditions have the reason `VersionApplied`) the condition fails after two failed attempts of the job, while the job is still retried: correct `spec.componentConfiguration`, and the chart is upgraded with the corrected values.

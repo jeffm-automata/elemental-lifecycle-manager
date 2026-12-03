@@ -22,6 +22,7 @@ import (
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -88,6 +89,7 @@ func (r *ReleaseValidator) ValidateCreate(ctx context.Context, release *lifecycl
 }
 
 // ValidateUpdate ensures that updates over a Release resource can only be done when no upgrade process is currently running.
+// An update that keeps the applied version may change the configuration of the release components and nothing else.
 func (r *ReleaseValidator) ValidateUpdate(ctx context.Context, oldRelease, newRelease *lifecyclev1alpha1.Release) (admission.Warnings, error) {
 	newReleaseVersion, err := validateReleaseVersion(newRelease.Spec.Version)
 	if err != nil {
@@ -110,7 +112,12 @@ func (r *ReleaseValidator) ValidateUpdate(ctx context.Context, oldRelease, newRe
 
 		switch indicator {
 		case 0:
-			return nil, fmt.Errorf("any edits over %q must come with an increment of the version", newRelease.Name)
+			// The version is the one that is applied. The configuration of the release components may change
+			// without a new version: the controller then reconciles the charts only and visits no node.
+			// Everything else says how nodes are upgraded and has no effect without an upgrade.
+			if !onlyComponentConfigDiffers(&oldRelease.Spec, &newRelease.Spec) {
+				return nil, fmt.Errorf("any edits over %q other than to the component configuration must come with an increment of the version", newRelease.Name)
+			}
 		case -1:
 			return nil, fmt.Errorf("new version must be greater than the currently applied one (%q)", oldRelease.Status.Version)
 		}
@@ -123,6 +130,15 @@ func (r *ReleaseValidator) ValidateUpdate(ctx context.Context, oldRelease, newRe
 	}
 
 	return nil, nil
+}
+
+// onlyComponentConfigDiffers reports whether the two specs are the same apart from the configuration of the
+// release components.
+func onlyComponentConfigDiffers(oldSpec, newSpec *lifecyclev1alpha1.ReleaseSpec) bool {
+	before, after := oldSpec.DeepCopy(), newSpec.DeepCopy()
+	before.ComponentConfig, after.ComponentConfig = nil, nil
+
+	return apiequality.Semantic.DeepEqual(before, after)
 }
 
 // ValidateDelete ensures that once a Release resource is created it cannot be accidentally deleted.

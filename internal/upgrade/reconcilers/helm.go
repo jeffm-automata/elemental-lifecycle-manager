@@ -49,6 +49,12 @@ const (
 	// The Helm Controller watches for HelmChart resources in this namespace.
 	HelmChartNamespace = "kube-system"
 
+	// componentsOnlyFailedAttempts is the number of failed attempts of a chart's Job after which a change of
+	// the chart configuration alone is reported as failed. The Helm Controller retries such a Job without an
+	// end that matters (its pod restarts the container in place; the Job's own limit is a thousand pods), and
+	// the Release could not be edited while it does.
+	componentsOnlyFailedAttempts = 2
+
 	// previousJobAnnotation holds the UID of the Job the Helm Controller ran for the previous HelmChart spec.
 	// The Helm Controller reuses Job names, so this tells the old Job apart from its replacement.
 	previousJobAnnotation = "lifecycle.suse.com/previous-job-uid"
@@ -58,7 +64,13 @@ const (
 type chartUpgradeResult struct {
 	chartName string
 	state     helm.ChartState
+	// detail says why the chart is in its state, when there is something to say.
+	detail string
 }
+
+// JobFailureReader returns how many attempts of a Job have failed, restarts of its container in place included,
+// and what the newest of them reported (an empty text when that is not known).
+type JobFailureReader func(ctx context.Context, job *batchv1.Job) (attempts int32, reason string)
 
 // HelmReconciler reconciles HelmChart resources for Helm chart deployments.
 type HelmReconciler struct {
@@ -72,6 +84,11 @@ type HelmReconciler struct {
 	strict bool
 	// phase is the upgrade phase that this reconciler serves
 	phase upgrade.Phase
+	// componentsOnly is set while the configuration of the charts is reconciled without an upgrade of the
+	// release version, see upgrade.Config.
+	componentsOnly bool
+	// JobFailure reads the reason of a failed chart Job. Optional.
+	JobFailure JobFailureReader
 }
 
 // NewPriorityHelmReconciler returns a Helm reconciler that handles the upgrade for charts from the priority upgrade phase.
@@ -103,6 +120,8 @@ func (r *HelmReconciler) Reconcile(ctx context.Context, config *upgrade.Config) 
 		return r.Phase().SkippedStatus(), nil
 	}
 
+	r.componentsOnly = config.ComponentsOnly
+
 	return r.reconcileHelmCharts(ctx, config.ReleaseNamespacedName.Name, config.ReleaseVersion, charts)
 }
 
@@ -121,7 +140,7 @@ func (r *HelmReconciler) reconcileHelmCharts(ctx context.Context, releaseName, r
 	var results []chartUpgradeResult
 	for _, chartConfig := range chartConfigs {
 		chartName := chartConfig.Chart.GetName()
-		state, err := r.reconcileChart(ctx, chartConfig)
+		state, detail, err := r.reconcileChart(ctx, chartConfig)
 		if err != nil {
 			return &upgrade.PhaseStatus{
 				State:   lifecyclev1alpha1.UpgradeFailed,
@@ -132,6 +151,7 @@ func (r *HelmReconciler) reconcileHelmCharts(ctx context.Context, releaseName, r
 		results = append(results, chartUpgradeResult{
 			chartName: chartName,
 			state:     state,
+			detail:    detail,
 		})
 
 		// If a chart is in progress, we need to wait before processing dependents
@@ -143,19 +163,23 @@ func (r *HelmReconciler) reconcileHelmCharts(ctx context.Context, releaseName, r
 		if state == helm.ChartStateFailed && r.strict {
 			// Failure in upgrading a chart should result in overall upgrade failure,
 			// and prevent moving forward to any other upgrade phase
+			message := fmt.Sprintf("Failed to upgrade chart %q", chartName)
+			if detail != "" {
+				message += ": " + detail
+			}
 			return &upgrade.PhaseStatus{
 				State:   lifecyclev1alpha1.UpgradeFailed,
-				Message: fmt.Sprintf("Failed to upgrade chart %q", chartName),
-			}, fmt.Errorf("upgrading chart %q", chartName)
+				Message: message,
+			}, withDetail(fmt.Errorf("upgrading chart %q", chartName), detail)
 		}
 	}
 
 	return r.aggregateResults(results, len(chartConfigs)), nil
 }
 
-// reconcileChart reconciles a single chart and returns its state.
+// reconcileChart reconciles a single chart and returns its state, with a detail when there is one.
 // If the chart is not installed on the cluster, it is skipped.
-func (r *HelmReconciler) reconcileChart(ctx context.Context, chartConfig *upgrade.HelmChartConfig) (helm.ChartState, error) {
+func (r *HelmReconciler) reconcileChart(ctx context.Context, chartConfig *upgrade.HelmChartConfig) (helm.ChartState, string, error) {
 	logger := log.FromContext(ctx)
 	chart := chartConfig.Chart
 	chartName := chart.GetName()
@@ -165,9 +189,9 @@ func (r *HelmReconciler) reconcileChart(ctx context.Context, chartConfig *upgrad
 	if err != nil {
 		if errors.Is(err, helm.ErrReleaseNotFound) {
 			logger.Info("Chart not installed on cluster, skipping", "chart", chartName)
-			return helm.ChartStateNotInstalled, nil
+			return helm.ChartStateNotInstalled, "", nil
 		}
-		return helm.ChartStateUnknown, fmt.Errorf("retrieving helm release: %w", err)
+		return helm.ChartStateUnknown, "", fmt.Errorf("retrieving helm release: %w", err)
 	}
 
 	// Check for existing HelmChart CR
@@ -178,36 +202,165 @@ func (r *HelmReconciler) reconcileChart(ctx context.Context, chartConfig *upgrad
 	}, existing)
 
 	if apierrors.IsNotFound(err) {
+		if r.componentsOnly {
+			return r.reconcileUnmanagedChartConfig(ctx, chartConfig, helmRelease)
+		}
+
 		if helmRelease.ChartVersion == chart.Version {
 			logger.Info("Chart already at target version", "chart", chartName, "version", chart.Version)
-			return helm.ChartStateVersionAlreadyInstalled, nil
+			return helm.ChartStateVersionAlreadyInstalled, "", nil
 		}
 
 		// Create new HelmChart CR from existing release
 		logger.Info("Creating HelmChart CR for upgrade", "chart", chartName,
 			"currentVersion", helmRelease.ChartVersion,
 			"targetVersion", chart.Version)
-		return helm.ChartStateInProgress, r.createHelmChartFromRelease(ctx, chartConfig, helmRelease)
+		return helm.ChartStateInProgress, "", r.createHelmChartFromRelease(ctx, chartConfig, helmRelease)
 	}
 
 	if err != nil {
-		return helm.ChartStateUnknown, fmt.Errorf("getting HelmChart: %w", err)
+		return helm.ChartStateUnknown, "", fmt.Errorf("getting HelmChart: %w", err)
+	}
+
+	if r.componentsOnly && existing.Spec.Version != chart.Version {
+		// A change of the configuration never changes the version of a chart.
+		return r.versionMismatch(ctx, chartConfig, existing.Spec.Version)
 	}
 
 	update, err := r.shouldUpdateChart(existing, chartConfig)
 	if err != nil {
-		return helm.ChartStateUnknown, fmt.Errorf("checking whether chart update is necessary: %w", err)
+		return helm.ChartStateUnknown, "", fmt.Errorf("checking whether chart update is necessary: %w", err)
 	}
 
 	if update {
 		logger.Info("Updating HelmChart", "chart", chartName,
 			"currentVersion", existing.Spec.Version,
 			"targetVersion", chart.Version)
-		return helm.ChartStateInProgress, r.updateHelmChart(ctx, chartConfig, existing)
+		return helm.ChartStateInProgress, "", r.updateHelmChart(ctx, chartConfig, existing)
+	}
+
+	if r.componentsOnly {
+		// With the failure policy retry the job of the Helm Controller ends without an error when "helm upgrade"
+		// has failed, and is started again, every minute. What Helm recorded for the release is what tells.
+		if detail, failed := failedWithValuesOf(existing, helmRelease); failed {
+			return helm.ChartStateFailed, detail, nil
+		}
 	}
 
 	// HelmChart exists with target version, check job status
 	return r.evaluateHelmChartJobStatus(ctx, existing)
+}
+
+const (
+	// helmStatusFailed is the status Helm records for a revision whose installation or upgrade failed.
+	helmStatusFailed = "failed"
+	// helmFailureMaxLength is the longest description of a failed revision that is reported.
+	helmFailureMaxLength = 600
+)
+
+// failedWithValuesOf reports whether the latest revision of the Helm release has failed with the values that
+// the given HelmChart resource states now, and what Helm recorded about it. A failed revision with other values
+// is the attempt before a correction: the job of the corrected values has not run yet. Values that come from
+// Secrets are not known here, so with them every failed latest revision counts.
+func failedWithValuesOf(chart *helmv1.HelmChart, release *helm.ReleaseInfo) (string, bool) {
+	if release == nil || release.Status != helmStatusFailed {
+		return "", false
+	}
+
+	if len(chart.Spec.ValuesSecrets) == 0 {
+		stated, err := helm.MergeHelmValues(chart.Spec.ValuesContent, chart.Spec.Values)
+		if err != nil || !equality.Semantic.DeepEqual(normalizeValues(stated), normalizeValues(release.Config)) {
+			return "", false
+		}
+	}
+
+	detail := "Helm recorded revision " + fmt.Sprint(release.Revisions) + " of the release as failed"
+	if description := strings.Join(strings.Fields(release.Description), " "); description != "" {
+		if len(description) > helmFailureMaxLength {
+			description = description[:helmFailureMaxLength] + "…"
+		}
+		detail += ": " + description
+	}
+	return detail, true
+}
+
+// reconcileUnmanagedChartConfig handles, for a change of the configuration alone, a chart that is installed
+// without a HelmChart resource. Such a chart is left as it is unless the Release configures it, and it is
+// only given a HelmChart resource at the version that is installed.
+func (r *HelmReconciler) reconcileUnmanagedChartConfig(ctx context.Context, chartConfig *upgrade.HelmChartConfig,
+	release *helm.ReleaseInfo) (helm.ChartState, string, error) {
+	chart := chartConfig.Chart
+
+	if !chartConfig.RuntimeConfig.Configured() {
+		return helm.ChartStateVersionAlreadyInstalled, "", nil
+	}
+
+	if release.ChartVersion != chart.Version {
+		return r.versionMismatch(ctx, chartConfig, release.ChartVersion)
+	}
+
+	if chartConfig.RuntimeConfig.ValuesFrom.SecretRef == nil {
+		desired, err := r.generateCustomValuesMap(chartConfig)
+		if err != nil {
+			return helm.ChartStateUnknown, "", fmt.Errorf("generating HelmChart custom values content: %w", err)
+		}
+
+		merged, err := helm.MergeHelmValues(release.Config, desired)
+		if err != nil {
+			return helm.ChartStateUnknown, "", fmt.Errorf("merging HelmChart values: %w", err)
+		}
+
+		if equality.Semantic.DeepEqual(normalizeValues(merged), normalizeValues(release.Config)) {
+			return helm.ChartStateVersionAlreadyInstalled, "", nil
+		}
+	}
+
+	log.FromContext(ctx).Info("Creating HelmChart CR for a change of the chart configuration",
+		"chart", chart.GetName(), "version", chart.Version)
+	return helm.ChartStateInProgress, "", r.createHelmChartFromRelease(ctx, chartConfig, release)
+}
+
+// versionMismatch reports a chart that is not installed at the version of the release while only the
+// configuration of the charts is reconciled. The chart is not touched. It is a failure only when the Release
+// configures the chart, because that configuration can not be applied.
+func (r *HelmReconciler) versionMismatch(ctx context.Context, chartConfig *upgrade.HelmChartConfig, installed string) (helm.ChartState, string, error) {
+	chart := chartConfig.Chart
+	log.FromContext(ctx).Info("Chart is not at the version of the release, leaving it as it is",
+		"chart", chart.GetName(), "installedVersion", installed, "releaseVersion", chart.Version)
+
+	if !chartConfig.RuntimeConfig.Configured() {
+		return helm.ChartStateVersionAlreadyInstalled, "", nil
+	}
+
+	return helm.ChartStateFailed, fmt.Sprintf("the chart is installed at version %s and the release has version %s: "+
+		"its configuration is not changed without an upgrade of the chart", installed, chart.Version), nil
+}
+
+// normalizeValues returns the given values the way they read after a JSON round trip, so that values
+// from different sources compare equal when they mean the same.
+func normalizeValues(values map[string]any) map[string]any {
+	if len(values) == 0 {
+		return nil
+	}
+
+	raw, err := json.Marshal(values)
+	if err != nil {
+		return values
+	}
+
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return values
+	}
+	return out
+}
+
+// withDetail adds a detail to the given error when there is one.
+func withDetail(err error, detail string) error {
+	if detail == "" {
+		return err
+	}
+	return fmt.Errorf("%w: %s", err, detail)
 }
 
 // createHelmChartFromRelease creates a HelmChart CR from an existing Helm release.
@@ -229,6 +382,11 @@ func (r *HelmReconciler) createHelmChartFromRelease(ctx context.Context, chartCo
 			return fmt.Errorf("marshaling HelmChart values: %w", err)
 		}
 		helmChart.Spec.ValuesContent = string(rawValues)
+	}
+
+	if r.componentsOnly {
+		// See updateHelmChart.
+		helmChart.Spec.FailurePolicy = helmv1.FailurePolicyRetry
 	}
 
 	return r.Create(ctx, helmChart)
@@ -272,7 +430,33 @@ func (r *HelmReconciler) updateHelmChart(ctx context.Context, chartConfig *upgra
 		return fmt.Errorf("resolving HelmChart values: %w", err)
 	}
 
+	if r.componentsOnly && retryInsteadOf(existing.Spec.FailurePolicy) {
+		// The default of the Helm Controller uninstalls a chart whose upgrade has failed and installs it again.
+		// A configuration that the chart does not accept must not take the chart away: the upgrade is tried
+		// again when the configuration changes.
+		previous := existing.Spec.FailurePolicy
+		existing.Spec.FailurePolicy = helmv1.FailurePolicyRetry
+
+		err := r.Update(ctx, existing)
+		if !apierrors.IsInvalid(err) {
+			return err
+		}
+
+		// A Helm Controller that does not know the policy yet: the chart keeps the policy it has.
+		log.FromContext(ctx).Info("The HelmChart resource was not accepted with the failure policy retry, updating it without",
+			"chart", chart.GetName(), "error", err.Error())
+		existing.Spec.FailurePolicy = previous
+	}
+
 	return r.Update(ctx, existing)
+}
+
+// retryInsteadOf reports whether a chart with the given failure policy gets the policy "retry" when its
+// configuration alone is changed. That is so for no policy and for "reinstall": the schema of the HelmChart
+// resource fills in "reinstall" when nothing is stated, so a stated "reinstall" can not be told from the default.
+// "abort" is always a choice and is kept.
+func retryInsteadOf(policy helmv1.FailurePolicy) bool {
+	return policy == "" || policy == helmv1.FailurePolicyReinstall
 }
 
 // buildHelmChart creates a HelmChart resource from the manifest chart definition.
@@ -339,9 +523,9 @@ func (r *HelmReconciler) resolveRepositoryURL(chartConfig *upgrade.HelmChartConf
 }
 
 // evaluateHelmChartJobStatus checks the status of the Helm upgrade job.
-func (r *HelmReconciler) evaluateHelmChartJobStatus(ctx context.Context, chart *helmv1.HelmChart) (helm.ChartState, error) {
+func (r *HelmReconciler) evaluateHelmChartJobStatus(ctx context.Context, chart *helmv1.HelmChart) (helm.ChartState, string, error) {
 	if chart.Status.JobName == "" {
-		return helm.ChartStateInProgress, nil
+		return helm.ChartStateInProgress, "", nil
 	}
 
 	job := &batchv1.Job{}
@@ -353,14 +537,14 @@ func (r *HelmReconciler) evaluateHelmChartJobStatus(ctx context.Context, chart *
 			// The Helm Controller sets no TTL on its Jobs and only deletes them when they need to be replaced.
 			// A manually deleted job will have the controller recreate the Job, so a missing Job should be
 			// reported as 'InProgress'.
-			return helm.ChartStateInProgress, nil
+			return helm.ChartStateInProgress, "", nil
 		}
-		return helm.ChartStateUnknown, err
+		return helm.ChartStateUnknown, "", err
 	}
 
 	if uid, ok := chart.Annotations[previousJobAnnotation]; ok && string(job.UID) == uid {
 		// The Job that handled the previous HelmChrat upgrade has not yet been replaced.
-		return helm.ChartStateInProgress, nil
+		return helm.ChartStateInProgress, "", nil
 	}
 
 	// Check job conditions
@@ -370,14 +554,38 @@ func (r *HelmReconciler) evaluateHelmChartJobStatus(ctx context.Context, chart *
 	})
 
 	if idx == -1 {
-		return helm.ChartStateInProgress, nil
+		if !r.componentsOnly {
+			return helm.ChartStateInProgress, "", nil
+		}
+
+		attempts, reason := r.jobFailure(ctx, job)
+		attempts = max(attempts, job.Status.Failed)
+		if attempts < componentsOnlyFailedAttempts {
+			return helm.ChartStateInProgress, "", nil
+		}
+
+		// The Job is still retried, and is looked at again: when it succeeds after all, so does the chart.
+		detail := fmt.Sprintf("%d attempts of the Helm job have failed", attempts)
+		if reason != "" {
+			detail += ": " + reason
+		}
+		return helm.ChartStateFailed, detail, nil
 	}
 
 	if job.Status.Conditions[idx].Type == batchv1.JobComplete {
-		return helm.ChartStateSucceeded, nil
+		return helm.ChartStateSucceeded, "", nil
 	}
 
-	return helm.ChartStateFailed, nil
+	_, reason := r.jobFailure(ctx, job)
+	return helm.ChartStateFailed, reason, nil
+}
+
+// jobFailure returns the failed attempts of the given Job and what the newest reported, as far as that can be read.
+func (r *HelmReconciler) jobFailure(ctx context.Context, job *batchv1.Job) (int32, string) {
+	if r.JobFailure == nil {
+		return 0, ""
+	}
+	return r.JobFailure(ctx, job)
 }
 
 // aggregateResults aggregates chart upgrade results into a single PhaseStatus.
@@ -390,7 +598,7 @@ func (r *HelmReconciler) aggregateResults(results []chartUpgradeResult, totalCha
 	}
 
 	var failed, inProgress, succeeded, skipped int
-	var failedChart string
+	var failedChart, failedDetail string
 
 	for _, result := range results {
 		switch result.state {
@@ -398,6 +606,7 @@ func (r *HelmReconciler) aggregateResults(results []chartUpgradeResult, totalCha
 			failed++
 			if failedChart == "" {
 				failedChart = result.chartName
+				failedDetail = result.detail
 			}
 		case helm.ChartStateInProgress:
 			inProgress++
@@ -409,9 +618,13 @@ func (r *HelmReconciler) aggregateResults(results []chartUpgradeResult, totalCha
 	}
 
 	if failed > 0 {
+		message := fmt.Sprintf("Chart %s upgrade failed", failedChart)
+		if failedDetail != "" {
+			message += ": " + failedDetail
+		}
 		return &upgrade.PhaseStatus{
 			State:   lifecyclev1alpha1.UpgradeFailed,
-			Message: fmt.Sprintf("Chart %s upgrade failed", failedChart),
+			Message: message,
 		}
 	}
 

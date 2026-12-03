@@ -10,6 +10,7 @@ When defining a `Release` resource, LCM enforces the following constraints:
 * Only one `Release` resource can exist on a cluster.
 * Updates of an existing `Release` resource are only allowed when **no** upgrade is currently in progress.
 * Downgrades of an existing `Release` resource `spec.version` field are not allowed.
+* An update that keeps the version that is applied (`spec.version` equals `status.version`) may change `spec.componentConfiguration` and nothing else. Every other change must come with an increment of the version.
 
 ## Spec
 
@@ -48,7 +49,7 @@ spec:
 
 ### Component Configurations
 
-> IMPORTANT: Component configuration can only be done **during a release version upgrade**. Configuring components outside of a release version upgrade is not **yet** supported.
+Component configuration is applied with a release version upgrade, and it can be changed afterwards **without a new version**: edit `spec.componentConfiguration` of a `Release` whose version is applied and leave `spec.version` as it is. See [Changing the configuration of a component without an upgrade](workflow.md#changing-the-configuration-of-a-component-without-an-upgrade).
 
 #### Helm
 

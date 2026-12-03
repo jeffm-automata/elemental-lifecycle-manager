@@ -82,6 +82,8 @@ type ReleaseReconciler struct {
 // +kubebuilder:rbac:groups=upgrade.cattle.io,resources=plans,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=helm.cattle.io,resources=helmcharts,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=pods,verbs=list
+// +kubebuilder:rbac:groups="",resources=pods/log,verbs=get
 // +kubebuilder:rbac:urls=/version,verbs=get
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
@@ -125,6 +127,13 @@ func (r *ReleaseReconciler) reconcileNormal(ctx context.Context, release *lifecy
 	if release.Status.ObservedGeneration != release.Generation {
 		release.Status.ObservedGeneration = release.Generation
 		release.Status.Conditions = nil
+		if release.Status.Version != "" && release.Status.Version == release.Spec.Version {
+			// The Release was edited without a change of its version, which is applied: what can differ is
+			// the configuration of its components. No node is visited for that.
+			logger.Info("The version is applied already, reconciling the configuration of the components only",
+				"version", release.Spec.Version)
+			markNodePhasesApplied(release, r.Pipeline.Phases())
+		}
 		initializePendingConditions(release, r.Pipeline.Phases())
 
 		return ctrl.Result{RequeueAfter: time.Second}, nil
@@ -132,14 +141,21 @@ func (r *ReleaseReconciler) reconcileNormal(ctx context.Context, release *lifecy
 
 	defer updateAppliedCondition(release, r.Pipeline.Phases())
 
+	configOnly := componentsOnly(release, r.Pipeline.Phases())
+
 	if !apimeta.IsStatusConditionTrue(release.Status.Conditions, upgrade.PhaseLCM.ConditionType()) {
-		status, err := r.autoUpgrade(ctx, release)
+		status, err := r.autoUpgrade(ctx, release, configOnly)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
 
 		if s := status.State; s != lifecyclev1alpha1.UpgradeSucceeded && s != lifecyclev1alpha1.UpgradeSkipped {
 			if s == lifecyclev1alpha1.UpgradeFailed {
+				if configOnly {
+					// A change of the configuration is reported as failed while its Helm job is still
+					// retried: look again, the job may succeed.
+					return ctrl.Result{RequeueAfter: requeueInterval}, nil
+				}
 				return ctrl.Result{}, nil
 			}
 			return ctrl.Result{RequeueAfter: requeueInterval}, nil
@@ -168,6 +184,8 @@ func (r *ReleaseReconciler) reconcileNormal(ctx context.Context, release *lifecy
 		return ctrl.Result{}, fmt.Errorf("parsing upgrade config: %w", err)
 	}
 
+	config.ComponentsOnly = configOnly
+
 	// Clean up plans from previous versions before creating new ones
 	if release.Status.Version != "" && release.Status.Version != config.ReleaseVersion {
 		if err := r.cleanupOldVersionPlans(ctx, release.Name, release.Status.Version); err != nil {
@@ -192,7 +210,7 @@ func (r *ReleaseReconciler) reconcileNormal(ctx context.Context, release *lifecy
 }
 
 // autoUpgrade upgrades the LCM charts to the target release and returns the resulting LCM phase status.
-func (r *ReleaseReconciler) autoUpgrade(ctx context.Context, release *lifecyclev1alpha1.Release) (*upgrade.PhaseStatus, error) {
+func (r *ReleaseReconciler) autoUpgrade(ctx context.Context, release *lifecyclev1alpha1.Release, configOnly bool) (*upgrade.PhaseStatus, error) {
 	config, err := r.prepareAutoUpgradeConfig(ctx, release)
 	if err != nil {
 		if configErr, ok := errors.AsType[upgrade.ConfigError](err); ok {
@@ -203,6 +221,8 @@ func (r *ReleaseReconciler) autoUpgrade(ctx context.Context, release *lifecyclev
 		}
 		return nil, fmt.Errorf("preparing LCM upgrade config: %w", err)
 	}
+
+	config.ComponentsOnly = configOnly
 
 	status, err := r.AutoUpgradeHandler.Reconcile(ctx, config)
 	if err != nil {

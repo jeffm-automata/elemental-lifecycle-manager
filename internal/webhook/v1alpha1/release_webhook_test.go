@@ -18,6 +18,8 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"fmt"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
@@ -28,6 +30,7 @@ import (
 	lifecyclev1alpha1 "github.com/suse/elemental-lifecycle-manager/api/v1alpha1"
 	"github.com/suse/elemental-lifecycle-manager/internal/upgrade/reconcilers"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -351,6 +354,81 @@ var _ = Describe("Release Webhook", Ordered, func() {
 			}
 
 			Expect(k8sClient.Update(ctx, release)).To(Succeed())
+		})
+	})
+
+	Context("When updating a Release at the version that is applied", Ordered, func() {
+		var release *lifecyclev1alpha1.Release
+
+		setApplied := func(status metav1.ConditionStatus, reason string) {
+			GinkgoHelper()
+
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: testReleaseName, Namespace: testNamespace}, release)).To(Succeed())
+			release.Status.Version = release.Spec.Version
+			meta.SetStatusCondition(&release.Status.Conditions, metav1.Condition{Type: lifecyclev1alpha1.ConditionApplied, Status: status, Reason: reason})
+			Expect(k8sClient.Status().Update(ctx, release)).To(Succeed())
+		}
+
+		// patch sends a merge patch of the spec, as a user does. The typed client would also send an empty
+		// "valuesFrom", which the schema of the Release does not accept without a secret reference.
+		patch := func(spec string) error {
+			target := &lifecyclev1alpha1.Release{ObjectMeta: metav1.ObjectMeta{Name: testReleaseName, Namespace: testNamespace}}
+			return k8sClient.Patch(ctx, target, client.RawPatch(types.MergePatchType, []byte(`{"spec":`+spec+`}`)))
+		}
+
+		chartValues := func(values string) string {
+			return `{"componentConfiguration":{"helm":[{"chart":"` + testChartName + `","values":` + values + `}]}}`
+		}
+
+		BeforeEach(func() {
+			release = &lifecyclev1alpha1.Release{}
+			setApplied(metav1.ConditionTrue, lifecyclev1alpha1.UpgradeSucceeded)
+		})
+
+		It("Should pass when only the values of a chart change", func() {
+			Expect(patch(chartValues(`{"replicaCount":2}`))).To(Succeed())
+		})
+
+		It("Should pass when the same values are sent again", func() {
+			Expect(patch(chartValues(`{"replicaCount":2}`))).To(Succeed())
+		})
+
+		It("Should be denied when the values come from a secret that is missing", func() {
+			err := patch(`{"componentConfiguration":{"helm":[{"chart":"` + testChartName + `","valuesFrom":{"secretRef":{"name":"missing-secret","keys":["values.yaml"]}}}]}}`)
+			Expect(err).To(MatchError(ContainSubstring("references a \"missing-secret\" secret that is missing")))
+		})
+
+		It("Should be denied when anything but the component configuration changes", func() {
+			err := patch(fmt.Sprintf(`{"disableDrain":%t}`, !release.Spec.DisableDrain))
+			Expect(err).To(MatchError(ContainSubstring("any edits over \"release\" other than to the component configuration must come with an increment of the version")))
+		})
+
+		It("Should be denied when the registry changes together with the values", func() {
+			err := patch(`{"registry":"other.example.com/release","componentConfiguration":{"helm":[{"chart":"` + testChartName + `","values":{"replicaCount":3}}]}}`)
+			Expect(err).To(MatchError(ContainSubstring("other than to the component configuration must come with an increment of the version")))
+		})
+
+		It("Should be denied while a change of the values is being applied", func() {
+			setApplied(metav1.ConditionFalse, lifecyclev1alpha1.UpgradeInProgress)
+
+			err := patch(chartValues(`{"replicaCount":3}`))
+			Expect(err).To(MatchError(ContainSubstring("cannot edit while upgrade is in \"InProgress\" state")))
+		})
+
+		It("Should pass when the values are corrected after a change of the values has failed", func() {
+			setApplied(metav1.ConditionFalse, lifecyclev1alpha1.UpgradeFailed)
+
+			Expect(patch(chartValues(`{"replicaCount":3}`))).To(Succeed())
+		})
+
+		It("Should pass when a later version is set after a change of the values has failed", func() {
+			setApplied(metav1.ConditionFalse, lifecyclev1alpha1.UpgradeFailed)
+
+			Expect(patch(`{"version":"1.0.3"}`)).To(Succeed())
+		})
+
+		It("Should pass when the component configuration is removed", func() {
+			Expect(patch(`{"componentConfiguration":null}`)).To(Succeed())
 		})
 	})
 

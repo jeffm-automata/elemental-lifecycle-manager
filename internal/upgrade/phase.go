@@ -41,6 +41,12 @@ func (p Phase) ConditionType() string {
 	return string(p) + "Upgraded"
 }
 
+// VisitsNodes reports whether the phase upgrades the nodes of the cluster, as opposed to the components
+// that run on it.
+func (p Phase) VisitsNodes() bool {
+	return p == PhaseOS || p == PhaseKubernetes
+}
+
 // SkippedStatus returns a skipped status for the given phase.
 func (p Phase) SkippedStatus() *PhaseStatus {
 	return &PhaseStatus{

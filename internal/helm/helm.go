@@ -70,6 +70,10 @@ type ReleaseInfo struct {
 	Namespace    string
 	Config       map[string]any
 	Revisions    int
+	// Status is the status of the latest revision as Helm records it ("deployed", "failed", ...).
+	Status string
+	// Description is what Helm recorded about the latest revision: for a failed one, the error.
+	Description string
 }
 
 // Client provides access to Helm release information.
@@ -124,10 +128,16 @@ func releaseInfo(rel helmrelease.Releaser, err error) (*ReleaseInfo, error) {
 		return nil, fmt.Errorf("unexpected release type: %T", rel)
 	}
 
-	return &ReleaseInfo{
+	info := &ReleaseInfo{
 		ChartVersion: release.Chart.Metadata.Version,
 		Namespace:    release.Namespace,
 		Config:       release.Config,
 		Revisions:    release.Version,
-	}, nil
+	}
+	if release.Info != nil {
+		info.Status = release.Info.Status.String()
+		info.Description = release.Info.Description
+	}
+
+	return info, nil
 }

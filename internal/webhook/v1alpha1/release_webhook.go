@@ -178,7 +178,13 @@ func (r *ReleaseValidator) ValidateUpdate(ctx context.Context, oldRelease, newRe
 				return nil, fmt.Errorf("any edits over %q other than to the component configuration must come with an increment of the version", newRelease.Name)
 			}
 		case -1:
-			return nil, fmt.Errorf("new version must be greater than the currently applied one (%q)", oldRelease.Status.Version)
+			downgrade := fmt.Errorf("new version must be greater than the currently applied one (%q)", oldRelease.Status.Version)
+			// Say everything that is wrong with the target at once: who asks for a withdrawn release that is also
+			// older than the applied one should learn both, and why it was withdrawn.
+			if _, pathErr := r.validateUpgradePath(ctx, oldRelease, newRelease); pathErr != nil {
+				return nil, fmt.Errorf("%w; %w", downgrade, pathErr)
+			}
+			return nil, downgrade
 		}
 	}
 

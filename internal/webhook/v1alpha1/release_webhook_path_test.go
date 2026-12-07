@@ -212,6 +212,22 @@ func TestUpdateIsCheckedAgainstTheAppliedReleaseAndTheNodes(t *testing.T) {
 		expectRefused(t, update("1.39.0-1.1"), "may not skip a Kubernetes minor version")
 	})
 
+	t.Run("a withdrawn release that is also older than the applied one is refused with both reasons", func(t *testing.T) {
+		expectRefused(t, update("1.37.2-30.1-e3p.6"),
+			`new version must be greater than the currently applied one ("1.37.2-30.1-e3p.10")`,
+			"release 1.37.2-30.1-e3p.6 is withdrawn by its publisher and can not be applied",
+			"RKE2 runs outside its SELinux domain. Use 1.37.2-30.1-e3p.7 or later")
+	})
+
+	t.Run("a downgrade whose registry does not answer is still refused as a downgrade", func(t *testing.T) {
+		v := validator(objects()...)
+		v.readFacts = func(context.Context, string, string) (*release.Facts, error) {
+			return nil, errors.New("dial tcp: i/o timeout")
+		}
+		_, err := v.ValidateUpdate(ctx, pathRelease(applied, applied), pathRelease("1.37.1-17.1", applied))
+		expectRefused(t, err, "new version must be greater than the currently applied one")
+	})
+
 	t.Run("a change of the component configuration alone is not looked up in a registry", func(t *testing.T) {
 		v := validator(objects()...)
 		v.readFacts = func(context.Context, string, string) (*release.Facts, error) {

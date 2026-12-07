@@ -101,10 +101,23 @@ spec:
                 - helm
                 type: object
                 x-kubernetes-preserve-unknown-fields: true
+              controlPlaneConcurrency:
+                description: |-
+                  ControlPlaneConcurrency specifies the maximum number of control plane nodes that are upgraded at the
+                  same time. Defaults to 1. A value that would take etcd below its quorum is refused when the Release is
+                  written: with three control plane nodes only one can be away, with five two.
+                format: int32
+                minimum: 1
+                type: integer
               disableDrain:
                 description: DisableDrain specifies whether nodes drain should be
                   disabled.
                 type: boolean
+              drainTimeout:
+                description: |-
+                  DrainTimeout specifies how long a node is given to evict its workloads before its upgrade job is failed,
+                  e.g. "10m". Defaults to 15 minutes. It has no effect on nodes that are not drained.
+                type: string
               registry:
                 description: Registry specifies an OCI registry to fetch release metadata
                   from.
@@ -258,6 +271,13 @@ spec:
                   currentNodes:
                     description: CurrentNodes names the nodes that an upgrade job
                       is running on right now.
+                    items:
+                      type: string
+                    type: array
+                  failedNodes:
+                    description: |-
+                      FailedNodes names the nodes on which an upgrade job has failed and has not succeeded since. The phase that
+                      failed is the one whose condition has the reason Failed; its message holds the reason of the failure.
                     items:
                       type: string
                     type: array

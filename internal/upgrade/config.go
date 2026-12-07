@@ -22,6 +22,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/google/go-containerregistry/pkg/name"
 	lifecyclev1alpha1 "github.com/suse/elemental-lifecycle-manager/api/v1alpha1"
@@ -57,6 +58,14 @@ type Config struct {
 	// its components was changed. No node is visited: the charts whose configuration differs from what is
 	// installed are brought to it, at the chart versions that they have.
 	ComponentsOnly bool
+	// DrainTimeout replaces the default time a node is given to evict its workloads. Zero keeps the default.
+	DrainTimeout time.Duration
+	// ControlPlaneConcurrency is the number of control plane nodes upgraded at the same time. Values below 2
+	// mean one at a time.
+	ControlPlaneConcurrency int64
+	// RetryRequest is the value of the retry request annotation of the Release. A value that a given up plan
+	// has not seen starts its retries again.
+	RetryRequest string
 	// OS contains all upgrade configurations related to the target operating system.
 	OS *OSConfig
 	// Kubernetes contains all upgrade configurations related to the target Kubernetes distribution.
@@ -120,6 +129,10 @@ type RuntimeConfig struct {
 	WorkerConcurrency int64
 	// UpgradeStrategy specifies how the nodes reach the target release. Empty means in place.
 	UpgradeStrategy lifecyclev1alpha1.UpgradeStrategy
+	// DrainTimeout, ControlPlaneConcurrency and RetryRequest: see Config.
+	DrainTimeout            time.Duration
+	ControlPlaneConcurrency int64
+	RetryRequest            string
 }
 
 // ConfigError specifies an error caused by invalid upgrade configuration coming either from runtime
@@ -177,9 +190,12 @@ func NewConfig(manifest *resolver.ResolvedManifest, releaseVersion string, relea
 	workerConcurrency := max(runtimeConfig.WorkerConcurrency, DefaultWorkerConcurrency)
 
 	config := &Config{
-		ReleaseNamespacedName: releaseNN,
-		ReleaseVersion:        releaseVersion,
-		UpgradeStrategy:       runtimeConfig.UpgradeStrategy,
+		ReleaseNamespacedName:   releaseNN,
+		ReleaseVersion:          releaseVersion,
+		UpgradeStrategy:         runtimeConfig.UpgradeStrategy,
+		DrainTimeout:            runtimeConfig.DrainTimeout,
+		ControlPlaneConcurrency: runtimeConfig.ControlPlaneConcurrency,
+		RetryRequest:            runtimeConfig.RetryRequest,
 		OS: &OSConfig{
 			Image:             core.Components.OperatingSystem.Image.Base,
 			Version:           ref.TagStr(),

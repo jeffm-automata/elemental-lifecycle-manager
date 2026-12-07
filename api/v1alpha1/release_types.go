@@ -20,6 +20,7 @@ package v1alpha1
 import (
 	"regexp"
 	"strings"
+	"time"
 
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -59,6 +60,18 @@ const (
 	// True when no check failed. False with reason Failed while a check fails: the upgrade does not start,
 	// the checks are repeated, and the upgrade starts by itself once they pass. The details are in status.preflight.
 	ConditionPreflightPassed = "PreflightPassed"
+)
+
+// RetryRequestedAnnotation on a Release asks for the upgrade of nodes to be tried again after it was given up:
+// a plan whose job failed is retried MaxPlanRetries times and then left alone, because a job that keeps failing
+// needs a person. When the person has looked, any new value of this annotation (the time, for instance) starts
+// the retries again. The annotation is not part of the spec: it starts no new upgrade and changes no version.
+const RetryRequestedAnnotation = "lifecycle.suse.com/retry-requested"
+
+// Limits of ReleaseSpec.DrainTimeout.
+const (
+	MinDrainTimeout = time.Minute
+	MaxDrainTimeout = 6 * time.Hour
 )
 
 // WithdrawnAnnotation marks a release as withdrawn by whoever publishes it: an annotation of the OCI manifest
@@ -156,6 +169,16 @@ type ReleaseSpec struct {
 	// +optional
 	// +kubebuilder:validation:Minimum=1
 	WorkerConcurrency *int32 `json:"workerConcurrency,omitempty"`
+	// ControlPlaneConcurrency specifies the maximum number of control plane nodes that are upgraded at the
+	// same time. Defaults to 1. A value that would take etcd below its quorum is refused when the Release is
+	// written: with three control plane nodes only one can be away, with five two.
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	ControlPlaneConcurrency *int32 `json:"controlPlaneConcurrency,omitempty"`
+	// DrainTimeout specifies how long a node is given to evict its workloads before its upgrade job is failed,
+	// e.g. "10m". Defaults to 15 minutes. It has no effect on nodes that are not drained.
+	// +optional
+	DrainTimeout *metav1.Duration `json:"drainTimeout,omitempty"`
 	// UpgradeStrategy specifies how the nodes of the cluster reach the operating system and
 	// Kubernetes versions of the target release.
 	// InPlace, the default when empty, upgrades every node in place.
@@ -258,6 +281,10 @@ type ReleaseProgress struct {
 	// CurrentNodes names the nodes that an upgrade job is running on right now.
 	// +optional
 	CurrentNodes []string `json:"currentNodes,omitempty"`
+	// FailedNodes names the nodes on which an upgrade job has failed and has not succeeded since. The phase that
+	// failed is the one whose condition has the reason Failed; its message holds the reason of the failure.
+	// +optional
+	FailedNodes []string `json:"failedNodes,omitempty"`
 	// Summary is the same as one sentence, e.g. "2 of 5 nodes upgraded (46%), phase OS".
 	// +optional
 	Summary string `json:"summary,omitempty"`

@@ -63,6 +63,8 @@ type progressInput struct {
 	OSControlPlanePlan, OSWorkerPlan string
 	// Applying names the nodes that an upgrade job of the target version is running on.
 	Applying []string
+	// Failed names the nodes of the plans of the target version whose job has failed.
+	Failed []string
 	// Previous is the progress that was reported before for the same generation of the Release.
 	Previous *lifecyclev1alpha1.ReleaseProgress
 }
@@ -138,6 +140,14 @@ func computeProgress(in progressInput) *lifecyclev1alpha1.ReleaseProgress {
 		progress.CurrentNodes = slices.Clone(in.Applying)
 		slices.Sort(progress.CurrentNodes)
 		progress.CurrentNodes = slices.Compact(progress.CurrentNodes)
+
+		progress.FailedNodes = slices.Clone(in.Failed)
+		slices.Sort(progress.FailedNodes)
+		progress.FailedNodes = slices.Compact(progress.FailedNodes)
+		// A node with a failed job is not one that is being worked on.
+		progress.CurrentNodes = slices.DeleteFunc(progress.CurrentNodes, func(node string) bool {
+			return slices.Contains(progress.FailedNodes, node)
+		})
 	}
 
 	// What was reported for this generation is not taken back: a node that joins during an upgrade adds steps,
@@ -152,6 +162,9 @@ func computeProgress(in progressInput) *lifecyclev1alpha1.ReleaseProgress {
 
 	progress.Summary = fmt.Sprintf("%d of %d nodes upgraded (%d%%), phase %s",
 		progress.NodesUpgraded, progress.NodesTotal, progress.Percent, progress.Phase)
+	if len(progress.FailedNodes) > 0 {
+		progress.Summary += ", an upgrade job failed on " + strings.Join(progress.FailedNodes, ", ")
+	}
 	if in.ComponentsOnly {
 		progress.Summary = fmt.Sprintf("%d%% of the component configuration reconciled, phase %s; no node is upgraded", progress.Percent, progress.Phase)
 	}
@@ -173,6 +186,16 @@ func nodeOSUpgraded(node *corev1.Node, in progressInput) bool {
 	}
 
 	return node.Labels[upgradeapi.LabelPlanName(planName)] == p.Status.LatestHash
+}
+
+// planJobFailed reports whether a job of the given plan has failed, as SUC records it on the plan.
+func planJobFailed(p *upgradecattlev1.Plan) bool {
+	for _, cond := range p.Status.Conditions {
+		if cond.Type == string(upgradecattlev1.PlanComplete) && cond.Status == corev1.ConditionFalse && cond.Reason == "JobFailed" {
+			return true
+		}
+	}
+	return false
 }
 
 // progressPhase names the step that the upgrade is at: the first one whose condition is not true.
@@ -252,6 +275,10 @@ func (r *ReleaseReconciler) updateProgress(ctx context.Context, release *lifecyc
 				continue
 			}
 			in.OSPlans[p.Name] = p
+			if planJobFailed(p) {
+				// SUC keeps the nodes of a failed job in the list of nodes that the plan is applied on.
+				in.Failed = append(in.Failed, p.Status.Applying...)
+			}
 			in.Applying = append(in.Applying, p.Status.Applying...)
 		}
 	}

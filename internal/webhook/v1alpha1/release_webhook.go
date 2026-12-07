@@ -34,6 +34,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	lifecyclev1alpha1 "github.com/suse/elemental-lifecycle-manager/api/v1alpha1"
+	"github.com/suse/elemental-lifecycle-manager/internal/plan"
 	"github.com/suse/elemental-lifecycle-manager/internal/release"
 	"github.com/suse/elemental-lifecycle-manager/internal/upgrade/reconcilers"
 	"github.com/suse/elemental-lifecycle-manager/internal/upgradepath"
@@ -80,6 +81,10 @@ func (r *ReleaseValidator) ValidateCreate(ctx context.Context, release *lifecycl
 
 	if _, err := validateReleaseVersion(release.Spec.Version); err != nil {
 		return nil, fmt.Errorf("validating release version: %w", err)
+	}
+
+	if err := r.validateRollout(ctx, release); err != nil {
+		return nil, err
 	}
 
 	releaseList := &lifecyclev1alpha1.ReleaseList{}
@@ -163,6 +168,10 @@ func (r *ReleaseValidator) ValidateUpdate(ctx context.Context, oldRelease, newRe
 		return nil, err
 	}
 
+	if err = r.validateRollout(ctx, newRelease); err != nil {
+		return nil, err
+	}
+
 	if oldRelease.Status.Version != "" {
 		indicator, err := newReleaseVersion.Compare(oldRelease.Status.Version)
 		if err != nil {
@@ -195,6 +204,40 @@ func (r *ReleaseValidator) ValidateUpdate(ctx context.Context, oldRelease, newRe
 	}
 
 	return r.validateUpgradePath(ctx, oldRelease, newRelease)
+}
+
+// validateRollout checks the options that say how nodes are taken out of service: the drain timeout must be
+// between one minute and six hours, and the control plane concurrency must leave etcd its quorum with the
+// control plane nodes that the cluster has.
+func (r *ReleaseValidator) validateRollout(ctx context.Context, release *lifecyclev1alpha1.Release) error {
+	if t := release.Spec.DrainTimeout; t != nil && (t.Duration < lifecyclev1alpha1.MinDrainTimeout || t.Duration > lifecyclev1alpha1.MaxDrainTimeout) {
+		return fmt.Errorf("drainTimeout must be between %s and %s, got %s",
+			lifecyclev1alpha1.MinDrainTimeout, lifecyclev1alpha1.MaxDrainTimeout, t.Duration)
+	}
+
+	wanted := release.Spec.ControlPlaneConcurrency
+	if wanted == nil || *wanted <= 1 {
+		return nil
+	}
+
+	nodes := &corev1.NodeList{}
+	if err := r.client.List(ctx, nodes); err != nil {
+		return fmt.Errorf("listing nodes: %w", err)
+	}
+
+	controlPlanes := 0
+	for i := range nodes.Items {
+		if _, isControlPlane := nodes.Items[i].Labels[plan.ControlPlaneLabel]; isControlPlane {
+			controlPlanes++
+		}
+	}
+
+	if safe := plan.MaxControlPlaneConcurrency(controlPlanes); int64(*wanted) > safe {
+		return fmt.Errorf("controlPlaneConcurrency %d would take etcd below its quorum: the cluster has %d control plane nodes, at most %d can be upgraded at the same time",
+			*wanted, controlPlanes, safe)
+	}
+
+	return nil
 }
 
 // onlyComponentConfigDiffers reports whether the two specs are the same apart from the configuration of the

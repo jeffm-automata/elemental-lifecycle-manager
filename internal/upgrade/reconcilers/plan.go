@@ -29,6 +29,7 @@ import (
 	upgradecattlev1 "github.com/rancher/system-upgrade-controller/pkg/apis/upgrade.cattle.io/v1"
 	"github.com/rancher/wrangler/v3/pkg/genericcondition"
 	lifecyclev1alpha1 "github.com/suse/elemental-lifecycle-manager/api/v1alpha1"
+	planbuilder "github.com/suse/elemental-lifecycle-manager/internal/plan"
 	"github.com/suse/elemental-lifecycle-manager/internal/upgrade"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -111,7 +112,7 @@ func (p *SUCPlanReconciler) Reconcile(ctx context.Context, desired *upgradecattl
 		}
 		result.Status.Message += note
 
-		if err := p.retryFailedPlan(ctx, plan, result.Status); err != nil {
+		if err := p.retryFailedPlan(ctx, plan, result.Status, desired.Annotations[planbuilder.RetryRequestAnnotation]); err != nil {
 			return nil, fmt.Errorf("retrying failed plan %q: %w", plan.Name, err)
 		}
 	}
@@ -168,7 +169,10 @@ func (p *SUCPlanReconciler) listNodesForPlan(ctx context.Context, plan *upgradec
 //
 // A Plan is retried MaxPlanRetries times. A job that failed for a passing reason, e.g. a node that took too long to reboot,
 // succeeds on a retry. A job that keeps failing needs a person, and retrying it for ever would only hide that.
-func (p *SUCPlanReconciler) retryFailedPlan(ctx context.Context, plan *upgradecattlev1.Plan, status *upgrade.PhaseStatus) error {
+//
+// A Plan that was given up is retried in full again when the Release carries a retry request that the Plan has
+// not seen (retryRequest, see lifecyclev1alpha1.RetryRequestedAnnotation): somebody has looked at the failure.
+func (p *SUCPlanReconciler) retryFailedPlan(ctx context.Context, plan *upgradecattlev1.Plan, status *upgrade.PhaseStatus, retryRequest string) error {
 	jobs := &batchv1.JobList{}
 	if err := p.List(ctx, jobs, client.InNamespace(plan.Namespace), client.MatchingLabels{upgradeapi.LabelPlan: plan.Name}); err != nil {
 		return fmt.Errorf("listing jobs: %w", err)
@@ -192,6 +196,19 @@ func (p *SUCPlanReconciler) retryFailedPlan(ctx context.Context, plan *upgradeca
 		// SUC only updates the Plan when the job of the retry finishes, until then the Plan shows the previous failure.
 		status.State = lifecyclev1alpha1.UpgradeInProgress
 		status.Message = fmt.Sprintf("Retry %d of %d in progress after: %s", retries, MaxPlanRetries, status.Message)
+	case retries >= MaxPlanRetries && retryRequest != "" && plan.Annotations[planbuilder.RetryRequestAnnotation] != retryRequest:
+		patch := client.MergeFrom(plan.DeepCopy())
+		plan.Annotations[planbuilder.RetryRequestAnnotation] = retryRequest
+		delete(plan.Annotations, PlanRetriesAnnotation)
+		delete(plan.Annotations, PlanRetryRequestedAtAnnotation)
+		if err := p.Patch(ctx, plan, patch); err != nil {
+			return fmt.Errorf("starting the retries again: %w", err)
+		}
+
+		log.FromContext(ctx).Info("Retrying a SUC Plan that was given up, on request", "name", plan.Name, "request", retryRequest)
+
+		status.State = lifecyclev1alpha1.UpgradeInProgress
+		status.Message = fmt.Sprintf("Retries started again on request (%s) after: %s", retryRequest, status.Message)
 	case retries >= MaxPlanRetries:
 		status.Message += fmt.Sprintf(". Giving up after %d retries", MaxPlanRetries)
 	case failedJobs > 0:

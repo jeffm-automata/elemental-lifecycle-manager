@@ -24,6 +24,7 @@ import (
 
 	upgradeapi "github.com/rancher/system-upgrade-controller/pkg/apis/upgrade.cattle.io"
 	upgradecattlev1 "github.com/rancher/system-upgrade-controller/pkg/apis/upgrade.cattle.io/v1"
+	"github.com/rancher/wrangler/v3/pkg/genericcondition"
 	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -363,5 +364,36 @@ func TestPreflightDoesNotHoldUpAnUpgradeThatHasStarted(t *testing.T) {
 	cond := apimeta.FindStatusCondition(rel.Status.Conditions, lifecyclev1alpha1.ConditionPreflightPassed)
 	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != lifecyclev1alpha1.UpgradeSkipped {
 		t.Errorf("PreflightPassed = %+v", cond)
+	}
+}
+
+func TestProgressNamesTheNodesWhoseUpgradeJobFailed(t *testing.T) {
+	conditions := progressConditions(upgrade.PhaseLCM.ConditionType(), lifecyclev1alpha1.ConditionManifestResolved, upgrade.PhasePriorityHelmCharts.ConditionType())
+
+	got := computeProgress(progressInput{Conditions: conditions, Phases: allPhases,
+		Nodes:    []corev1.Node{progressNode("cp1", true, true, progressK8s), progressNode("worker1", false, false, progressOldK8s), progressNode("worker2", false, false, progressOldK8s)},
+		Applying: []string{"worker1", "worker2"}, Failed: []string{"worker2", "worker2"}})
+
+	if len(got.FailedNodes) != 1 || got.FailedNodes[0] != "worker2" {
+		t.Errorf("failed nodes %v", got.FailedNodes)
+	}
+	if len(got.CurrentNodes) != 1 || got.CurrentNodes[0] != "worker1" {
+		t.Errorf("a node with a failed job is not at work: %v", got.CurrentNodes)
+	}
+	if want := "0 of 3 nodes upgraded (22%), phase OS, an upgrade job failed on worker2"; got.Summary != want {
+		t.Errorf("summary %q, want %q", got.Summary, want)
+	}
+
+	// Applied: nothing is failed any more.
+	if applied := computeProgress(progressInput{Conditions: conditions, Phases: allPhases, Applied: true, Failed: []string{"worker2"}}); len(applied.FailedNodes) != 0 {
+		t.Errorf("an applied release has no failed nodes: %v", applied.FailedNodes)
+	}
+
+	failed := &upgradecattlev1.Plan{Status: upgradecattlev1.PlanStatus{Conditions: []genericcondition.GenericCondition{
+		{Type: string(upgradecattlev1.PlanComplete), Status: corev1.ConditionFalse, Reason: "JobFailed"}}}}
+	running := &upgradecattlev1.Plan{Status: upgradecattlev1.PlanStatus{Conditions: []genericcondition.GenericCondition{
+		{Type: string(upgradecattlev1.PlanComplete), Status: corev1.ConditionFalse, Reason: "SyncJob"}}}}
+	if !planJobFailed(failed) || planJobFailed(running) || planJobFailed(&upgradecattlev1.Plan{}) {
+		t.Error("only the reason JobFailed is a failed job")
 	}
 }

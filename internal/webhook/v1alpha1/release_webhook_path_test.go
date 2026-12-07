@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -239,4 +240,53 @@ func TestUpdateIsCheckedAgainstTheAppliedReleaseAndTheNodes(t *testing.T) {
 			t.Fatalf("unexpected answer: %v, warnings %v", err, warnings)
 		}
 	})
+}
+
+func controlPlaneNode(name string) *corev1.Node {
+	node := pathNode(name, "v1.37.2+rke2r1")
+	node.Labels = map[string]string{"node-role.kubernetes.io/control-plane": "true"}
+	return node
+}
+
+func TestRolloutOptionsAreValidated(t *testing.T) {
+	ctx := context.Background()
+	three := []client.Object{controlPlaneNode("cp1"), controlPlaneNode("cp2"), controlPlaneNode("cp3"), pathNode("worker1", "v1.37.2+rke2r1")}
+	five := append([]client.Object{controlPlaneNode("cp4"), controlPlaneNode("cp5")}, three...)
+
+	with := func(concurrency int32, timeout time.Duration) *lifecyclev1alpha1.Release {
+		rel := pathRelease("1.37.2-32.1-e3p.1", "")
+		if concurrency > 0 {
+			rel.Spec.ControlPlaneConcurrency = &concurrency
+		}
+		if timeout > 0 {
+			rel.Spec.DrainTimeout = &metav1.Duration{Duration: timeout}
+		}
+		return rel
+	}
+
+	if _, err := validator(three...).ValidateCreate(ctx, with(1, 10*time.Minute)); err != nil {
+		t.Fatalf("one control plane node at a time and a drain timeout of 10 minutes must be accepted: %v", err)
+	}
+
+	_, err := validator(three...).ValidateCreate(ctx, with(2, 0))
+	expectRefused(t, err, "controlPlaneConcurrency 2 would take etcd below its quorum", "3 control plane nodes, at most 1")
+
+	if _, err = validator(five...).ValidateCreate(ctx, with(2, 0)); err != nil {
+		t.Fatalf("two of five control plane nodes leave etcd its quorum: %v", err)
+	}
+	_, err = validator(five...).ValidateCreate(ctx, with(3, 0))
+	expectRefused(t, err, "5 control plane nodes, at most 2")
+
+	_, err = validator(three...).ValidateCreate(ctx, with(0, 10*time.Second))
+	expectRefused(t, err, "drainTimeout must be between 1m0s and 6h0m0s, got 10s")
+	_, err = validator(three...).ValidateCreate(ctx, with(0, 7*time.Hour))
+	expectRefused(t, err, "drainTimeout must be between")
+
+	// The same on an update of an applied Release.
+	_, err = validator(three...).ValidateUpdate(ctx, pathRelease("1.37.2-30.1-e3p.10", "1.37.2-30.1-e3p.10"), func() *lifecyclev1alpha1.Release {
+		rel := with(2, 0)
+		rel.Status = pathRelease("x", "1.37.2-30.1-e3p.10").Status
+		return rel
+	}())
+	expectRefused(t, err, "would take etcd below its quorum")
 }

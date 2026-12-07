@@ -27,6 +27,7 @@ import (
 	upgradecattlev1 "github.com/rancher/system-upgrade-controller/pkg/apis/upgrade.cattle.io/v1"
 	"github.com/rancher/wrangler/v3/pkg/genericcondition"
 	lifecyclev1alpha1 "github.com/suse/elemental-lifecycle-manager/api/v1alpha1"
+	planbuilder "github.com/suse/elemental-lifecycle-manager/internal/plan"
 	"github.com/suse/elemental-lifecycle-manager/internal/upgrade/reconcilers"
 	"github.com/suse/elemental-lifecycle-manager/internal/upgrade/reconcilers/testutil"
 	batchv1 "k8s.io/api/batch/v1"
@@ -343,6 +344,62 @@ var _ = Describe("SUCPlanReconciler", func() {
 				Expect(result.Status.State).To(Equal(lifecyclev1alpha1.UpgradeInProgress))
 				retries, _ := planRetries()
 				Expect(retries).To(Equal("2"))
+			})
+
+			It("should start the retries of a plan that was given up again when the Release asks for it, once per request", func() {
+				for retry := 1; retry <= reconcilers.MaxPlanRetries; retry++ {
+					Expect(fakeClient.Delete(ctx, failedJob)).To(Succeed())
+					_, err := reconciler.Reconcile(ctx, desiredPlan)
+					Expect(err).NotTo(HaveOccurred())
+					failedJob = newPlanJob(desiredPlan, fmt.Sprintf("failed-%d", retry), batchv1.JobFailed)
+					Expect(fakeClient.Create(ctx, failedJob)).To(Succeed())
+					now = now.Add(45 * time.Minute)
+				}
+				Expect(fakeClient.Delete(ctx, failedJob)).To(Succeed())
+				now = now.Add(15 * time.Minute)
+
+				result, err := reconciler.Reconcile(ctx, desiredPlan)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(result.Status.Message).To(HaveSuffix(". Giving up after 3 retries"))
+
+				By("asking for a retry on the Release: the plan that is reconciled carries the request")
+				asked := desiredPlan.DeepCopy()
+				asked.Annotations = map[string]string{planbuilder.RetryRequestAnnotation: "2026-12-07T05:00:00Z"}
+
+				result, err = reconciler.Reconcile(ctx, asked)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(result.Status.State).To(Equal(lifecyclev1alpha1.UpgradeInProgress))
+				Expect(result.Status.Message).To(HavePrefix("Retries started again on request (2026-12-07T05:00:00Z) after: Plan test-plan failed"))
+
+				_, counted := planRetries()
+				Expect(counted).To(BeFalse())
+
+				result, err = reconciler.Reconcile(ctx, asked)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(result.Status.Message).To(HavePrefix("Retry 1 of 3 in progress"))
+
+				By("failing three more times: the same request does not start the retries a second time")
+				for retry := 1; retry <= reconcilers.MaxPlanRetries; retry++ {
+					failedJob = newPlanJob(desiredPlan, fmt.Sprintf("failed-again-%d", retry), batchv1.JobFailed)
+					Expect(fakeClient.Create(ctx, failedJob)).To(Succeed())
+					now = now.Add(45 * time.Minute)
+					_, err = reconciler.Reconcile(ctx, asked)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(fakeClient.Delete(ctx, failedJob)).To(Succeed())
+					_, err = reconciler.Reconcile(ctx, asked)
+					Expect(err).NotTo(HaveOccurred())
+				}
+				now = now.Add(15 * time.Minute)
+				result, err = reconciler.Reconcile(ctx, asked)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(result.Status.State).To(Equal(lifecyclev1alpha1.UpgradeFailed))
+				Expect(result.Status.Message).To(HaveSuffix(". Giving up after 3 retries"))
+
+				By("a new request starts them again")
+				asked.Annotations[planbuilder.RetryRequestAnnotation] = "2026-12-07T09:00:00Z"
+				result, err = reconciler.Reconcile(ctx, asked)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(result.Status.Message).To(HavePrefix("Retries started again on request (2026-12-07T09:00:00Z)"))
 			})
 
 			It("should report the failure of a retry and retry again, up to the limit", func() {

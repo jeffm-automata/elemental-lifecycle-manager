@@ -296,6 +296,9 @@ func (r *OSReconciler) preparePlans(ctx context.Context, config *upgrade.Config)
 		return nil, nil, false, fmt.Errorf("generating OS worker plan: %w", err)
 	}
 
+	rollout(config).Apply(cpPlan, true)
+	rollout(config).Apply(wkPlan, false)
+
 	// A worker plan that has been created stays part of the phase when the cluster has no worker nodes
 	// at the moment, e.g. because the only worker failed its upgrade and is being replaced. The phase
 	// must not report success while that plan has not completed.
@@ -309,6 +312,15 @@ func (r *OSReconciler) preparePlans(ctx context.Context, config *upgrade.Config)
 	}
 
 	return planList, allNodes.Items, onePass, nil
+}
+
+// rollout returns the rollout options of the upgrade, to be applied to every plan that upgrades nodes.
+func rollout(config *upgrade.Config) plan.Rollout {
+	return plan.Rollout{
+		DrainTimeout:            config.DrainTimeout,
+		ControlPlaneConcurrency: config.ControlPlaneConcurrency,
+		RetryRequest:            config.RetryRequest,
+	}
 }
 
 // onePassRequired reports whether the OS plans also have to bring the nodes to the Kubernetes version of the release.

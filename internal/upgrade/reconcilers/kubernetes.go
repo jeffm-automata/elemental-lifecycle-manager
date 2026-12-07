@@ -244,6 +244,8 @@ func (r *KubernetesReconciler) preparePlans(ctx context.Context, config *upgrade
 	}
 
 	wkPlan := plan.KubernetesWorker(config.ReleaseNamespacedName.Name, config.ReleaseVersion, k8sConfig.Version, k8sConfig.DrainOpts.Worker, k8sConfig.WorkerConcurrency)
+	rollout(config).Apply(cpPlan, true)
+	rollout(config).Apply(wkPlan, false)
 
 	// A worker plan that has been created stays part of the phase when the cluster
 	// has no worker nodes at the moment, see the OS reconciler.

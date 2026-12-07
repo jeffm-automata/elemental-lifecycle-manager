@@ -577,6 +577,13 @@ func (r *ReleaseReconciler) parseUpgradeConfig(ctx context.Context, manifest *re
 		return nil, fmt.Errorf("parsing drain options: %w", err)
 	}
 
+	// The webhook refuses a control plane concurrency that etcd does not survive. The number of control plane
+	// nodes may have changed since: what is used never exceeds what is safe now.
+	controlPlaneConcurrency, err := r.safeControlPlaneConcurrency(ctx, release)
+	if err != nil {
+		return nil, err
+	}
+
 	runtimeCharts := runtimeHelmChartConfigs(release)
 
 	if err := r.handleSUCOwner(ctx, manifest, runtimeCharts); err != nil {
@@ -587,10 +594,13 @@ func (r *ReleaseReconciler) parseUpgradeConfig(ctx context.Context, manifest *re
 		release.Spec.Version,
 		types.NamespacedName{Name: release.Name, Namespace: release.Namespace},
 		&upgrade.RuntimeConfig{
-			DrainOpts:         opts,
-			HelmCharts:        runtimeCharts,
-			WorkerConcurrency: int64(ptr.Deref(release.Spec.WorkerConcurrency, 0)),
-			UpgradeStrategy:   release.Spec.UpgradeStrategy,
+			DrainOpts:               opts,
+			HelmCharts:              runtimeCharts,
+			WorkerConcurrency:       int64(ptr.Deref(release.Spec.WorkerConcurrency, 0)),
+			UpgradeStrategy:         release.Spec.UpgradeStrategy,
+			DrainTimeout:            ptr.Deref(release.Spec.DrainTimeout, metav1.Duration{}).Duration,
+			ControlPlaneConcurrency: controlPlaneConcurrency,
+			RetryRequest:            release.Annotations[lifecyclev1alpha1.RetryRequestedAnnotation],
 		})
 	if err != nil {
 		return nil, err
@@ -598,6 +608,36 @@ func (r *ReleaseReconciler) parseUpgradeConfig(ctx context.Context, manifest *re
 	config.OnePass = r.OnePassUpgrade
 
 	return config, nil
+}
+
+// safeControlPlaneConcurrency returns the control plane concurrency that the Release asks for, lowered to what
+// etcd survives with the control plane nodes that the cluster has now.
+func (r *ReleaseReconciler) safeControlPlaneConcurrency(ctx context.Context, release *lifecyclev1alpha1.Release) (int64, error) {
+	wanted := int64(ptr.Deref(release.Spec.ControlPlaneConcurrency, 1))
+	if wanted <= 1 {
+		return 1, nil
+	}
+
+	nodeList := &corev1.NodeList{}
+	if err := r.List(ctx, nodeList); err != nil {
+		return 0, fmt.Errorf("listing nodes: %w", err)
+	}
+
+	controlPlanes := 0
+	for _, node := range nodeList.Items {
+		if _, isControlPlane := node.Labels[plan.ControlPlaneLabel]; isControlPlane {
+			controlPlanes++
+		}
+	}
+
+	safe := plan.MaxControlPlaneConcurrency(controlPlanes)
+	if wanted > safe {
+		log.FromContext(ctx).Info("Control plane concurrency lowered to what etcd survives",
+			"requested", wanted, "used", safe, "controlPlaneNodes", controlPlanes)
+		return safe, nil
+	}
+
+	return wanted, nil
 }
 
 const (

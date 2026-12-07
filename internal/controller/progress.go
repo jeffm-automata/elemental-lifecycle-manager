@@ -270,8 +270,8 @@ func (r *ReleaseReconciler) updateProgress(ctx context.Context, release *lifecyc
 		in.OSPlans = map[string]*upgradecattlev1.Plan{}
 		for i := range planList.Items {
 			p := &planList.Items[i]
-			if plan.IsOSPrePull(p.Name) {
-				// Pulls an image on every node at once and upgrades nothing.
+			if plan.IsOSPrePull(p.Name) || plan.IsNodeProbe(p.Name) {
+				// Pulls an image on every node at once, or asks the nodes what they run: upgrades nothing.
 				continue
 			}
 			in.OSPlans[p.Name] = p

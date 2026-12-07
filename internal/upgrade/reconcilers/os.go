@@ -18,20 +18,28 @@ limitations under the License.
 package reconcilers
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	upgradeapi "github.com/rancher/system-upgrade-controller/pkg/apis/upgrade.cattle.io"
 	upgradecattlev1 "github.com/rancher/system-upgrade-controller/pkg/apis/upgrade.cattle.io/v1"
 	lifecyclev1alpha1 "github.com/suse/elemental-lifecycle-manager/api/v1alpha1"
+	"github.com/suse/elemental-lifecycle-manager/internal/nodeprobe"
 	"github.com/suse/elemental-lifecycle-manager/internal/plan"
+	"github.com/suse/elemental-lifecycle-manager/internal/release"
 	"github.com/suse/elemental-lifecycle-manager/internal/upgrade"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // OSReconciler ensures that the operating system of the cluster nodes reflects the desired release state.
@@ -43,10 +51,184 @@ type OSReconciler struct {
 	// the Kubernetes phase compares against. It is only used when nodes are upgraded in one pass, because the
 	// Kubernetes version then changes during this phase. Optional.
 	PackagedComponents KubernetesPackagedComponentsHandler
+
+	// ProbeImage is the image of the Lifecycle Manager itself. When set, the nodes are asked which operating system
+	// image they run before any of them is visited (see probeNodes), and a node that runs the image of the release
+	// already gets no upgrade job. Empty: every node is visited, as before the probe existed.
+	ProbeImage string
+	// ProbeCommand starts the probe in ProbeImage. Empty means DefaultProbeCommand.
+	ProbeCommand []string
+	// ProbeTimeout is how long the answers of the nodes are waited for before the nodes that have not answered
+	// are upgraded as before. Zero means DefaultProbeTimeout.
+	ProbeTimeout time.Duration
+	// PodReader lists the pods of the probe. Nil means the client of the reconciler.
+	PodReader client.Reader
+	// Now returns the current time. Nil means time.Now.
+	Now func() time.Time
 }
+
+// DefaultProbeTimeout is how long the nodes are given to say which operating system image they run.
+const DefaultProbeTimeout = 3 * time.Minute
+
+// DefaultProbeCommand starts the probe in the image of the Lifecycle Manager.
+var DefaultProbeCommand = []string{"/manager", nodeprobe.Subcommand}
+
+// probeStartedAnnotation holds the time at which the probe plan was created.
+const probeStartedAnnotation = "lifecycle.suse.com/probe-started-at"
 
 func NewOSReconciler(c client.Client, sucReconciler PlanReconciler) *OSReconciler {
 	return &OSReconciler{Client: c, sucReconciler: sucReconciler}
+}
+
+func (r *OSReconciler) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
+}
+
+// probeKey is where the answers of the nodes for a release version are kept beside the cached manifests.
+func probeKey(releaseVersion string) string {
+	return "node-probe-" + lifecyclev1alpha1.SanitizeVersion(releaseVersion)
+}
+
+// probeNodes finds out which nodes already run the operating system image of the release, without visiting them.
+//
+// Until now only the upgrade job knew: it runs in the operating system image of the release (a pull of more than a
+// gigabyte) after the node has been cordoned, finds the node on the release and leaves. For the Release of the
+// version that a cluster was created with that meant a cordon and an image pull on every node, for nothing.
+//
+// A plan that neither cordons nor drains runs the probe of internal/nodeprobe on every node. The answers are read
+// from the pods and kept in the ConfigMap of the manifest cache, because the pods of a finished job are removed
+// and this phase is reconciled again and again while the later phases run.
+//
+// It returns the names of the nodes that run the image of the release. While answers are missing and the timeout
+// has not passed it returns a status to report instead; after the timeout a node that has not answered is treated
+// as one that has to be upgraded, which is what happened to every node before.
+func (r *OSReconciler) probeNodes(ctx context.Context, config *upgrade.Config, nodes []corev1.Node) (map[string]bool, *upgrade.PhaseStatus, error) {
+	if r.ProbeImage == "" || len(nodes) == 0 {
+		return nil, nil, nil
+	}
+
+	cache := &release.ManifestCache{Client: r.Client}
+	namespace, key := config.ReleaseNamespacedName.Namespace, probeKey(config.ReleaseVersion)
+
+	answers := map[string]nodeprobe.Result{}
+	if stored, found, err := cache.GetValue(ctx, namespace, key); err != nil {
+		return nil, nil, fmt.Errorf("reading the answers of the nodes: %w", err)
+	} else if found {
+		// Answers that can not be read are asked for again.
+		_ = json.Unmarshal([]byte(stored), &answers)
+	}
+
+	onTarget := func() map[string]bool {
+		out := map[string]bool{}
+		for _, node := range nodes {
+			if answer, ok := answers[node.Name]; ok && answer.Error == "" && nodeprobe.SameImage(answer.OSImage, config.OS.Image) {
+				out[node.Name] = true
+			}
+		}
+		return out
+	}
+	missing := func() []string {
+		var out []string
+		for _, node := range nodes {
+			if _, ok := answers[node.Name]; !ok {
+				out = append(out, node.Name)
+			}
+		}
+		return out
+	}
+
+	if len(missing()) == 0 {
+		return onTarget(), nil, nil
+	}
+
+	// Once the upgrade plans of this release exist the decision has been taken: a node that joins later is taken
+	// by them, as before.
+	cpPlan := &upgradecattlev1.Plan{}
+	err := r.Get(ctx, client.ObjectKey{Namespace: plan.Namespace, Name: plan.OSPlanName(config.OS.Version, true)}, cpPlan)
+	if err == nil {
+		return onTarget(), nil, nil
+	} else if !apierrors.IsNotFound(err) {
+		return nil, nil, fmt.Errorf("retrieving OS control-plane plan: %w", err)
+	}
+
+	command := r.ProbeCommand
+	if len(command) == 0 {
+		command = DefaultProbeCommand
+	}
+	probe := plan.NodeProbe(config.ReleaseNamespacedName.Name, config.ReleaseVersion, r.ProbeImage, command)
+
+	existing := &upgradecattlev1.Plan{}
+	err = r.Get(ctx, client.ObjectKeyFromObject(probe), existing)
+	switch {
+	case apierrors.IsNotFound(err):
+		probe.Annotations = map[string]string{probeStartedAnnotation: r.now().UTC().Format(time.RFC3339)}
+		if err = r.Create(ctx, probe); err != nil && !apierrors.IsAlreadyExists(err) {
+			return nil, nil, fmt.Errorf("creating plan %q: %w", probe.Name, err)
+		}
+		existing = probe
+		log.FromContext(ctx).Info("Asking the nodes which operating system image they run", "plan", probe.Name)
+	case err != nil:
+		return nil, nil, fmt.Errorf("retrieving plan %q: %w", probe.Name, err)
+	}
+
+	reader := r.PodReader
+	if reader == nil {
+		reader = r.Client
+	}
+	pods := &corev1.PodList{}
+	if err = reader.List(ctx, pods, client.InNamespace(plan.Namespace), client.MatchingLabels{upgradeapi.LabelPlan: probe.Name}); err != nil {
+		return nil, nil, fmt.Errorf("listing the pods of plan %q: %w", probe.Name, err)
+	}
+
+	changed := false
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		for _, status := range pod.Status.ContainerStatuses {
+			if status.State.Terminated == nil || pod.Spec.NodeName == "" {
+				continue
+			}
+			if answer, ok := nodeprobe.Parse(status.State.Terminated.Message); ok {
+				if previous, known := answers[pod.Spec.NodeName]; !known || previous != answer {
+					answers[pod.Spec.NodeName] = answer
+					changed = true
+				}
+			}
+		}
+	}
+
+	if changed {
+		data, _ := json.Marshal(answers)
+		if err = cache.SetValue(ctx, namespace, key, string(data)); err != nil {
+			return nil, nil, fmt.Errorf("keeping the answers of the nodes: %w", err)
+		}
+	}
+
+	stillMissing := missing()
+	if len(stillMissing) == 0 {
+		return onTarget(), nil, nil
+	}
+
+	timeout := r.ProbeTimeout
+	if timeout <= 0 {
+		timeout = DefaultProbeTimeout
+	}
+	started, _ := time.Parse(time.RFC3339, existing.Annotations[probeStartedAnnotation])
+	if !started.IsZero() && r.now().Sub(started) < timeout {
+		return nil, &upgrade.PhaseStatus{
+			State: lifecyclev1alpha1.UpgradeInProgress,
+			Message: fmt.Sprintf("Asking the nodes which operating system image they run, before any of them is visited: %d of %d have answered",
+				len(nodes)-len(stillMissing), len(nodes)),
+		}, nil
+	}
+
+	slices.Sort(stillMissing)
+	log.FromContext(ctx).Info("Nodes did not say which operating system image they run, they are upgraded as usual",
+		"nodes", strings.Join(stillMissing, ", "))
+
+	return onTarget(), nil, nil
 }
 
 func (r *OSReconciler) Phase() upgrade.Phase {
@@ -77,13 +259,48 @@ func (r *OSReconciler) Reconcile(ctx context.Context, config *upgrade.Config) (*
 		"version", osConfig.Version,
 		"release", config.ReleaseNamespacedName.Name)
 
+	// Ask the nodes what they run before any of them is visited: a node on the image of the release gets no job.
+	current := &corev1.NodeList{}
+	if err := r.List(ctx, current); err != nil {
+		return nil, fmt.Errorf("listing cluster nodes: %w", err)
+	}
+
+	onTarget, waiting, err := r.probeNodes(ctx, config, current.Items)
+	if err != nil {
+		return nil, fmt.Errorf("asking the nodes for their operating system image: %w", err)
+	}
+	if waiting != nil {
+		return waiting, nil
+	}
+
+	var exclude []string
+	for _, node := range current.Items {
+		if onTarget[node.Name] {
+			exclude = append(exclude, cmp.Or(node.Labels[corev1.LabelHostname], node.Name))
+		}
+	}
+
+	if len(exclude) == len(current.Items) && len(exclude) > 0 {
+		// Nothing to do on any node. The plan that asked them has served its purpose.
+		probe := &upgradecattlev1.Plan{ObjectMeta: metav1.ObjectMeta{Namespace: plan.Namespace, Name: plan.NodeProbeName(config.ReleaseVersion)}}
+		if err := r.Delete(ctx, probe); client.IgnoreNotFound(err) != nil {
+			return nil, fmt.Errorf("deleting plan %q: %w", probe.Name, err)
+		}
+
+		return &upgrade.PhaseStatus{
+			State: lifecyclev1alpha1.UpgradeSucceeded,
+			Message: fmt.Sprintf("All %d nodes already run the operating system of the release (%s): no node was cordoned or visited by an upgrade job",
+				len(exclude), osConfig.Image),
+		}, nil
+	}
+
 	// Let the nodes pull the OS image while they wait for their turn. The upgrade does not depend on the outcome.
-	if err := r.ensurePrePull(ctx, config); err != nil {
+	if err := r.ensurePrePull(ctx, config, exclude); err != nil {
 		return nil, fmt.Errorf("pulling the OS image in advance: %w", err)
 	}
 
 	// prepare an ordered list of SUC Plans for the different node types of the cluster.
-	plans, nodes, onePass, err := r.preparePlans(ctx, config)
+	plans, nodes, onePass, err := r.preparePlans(ctx, config, exclude)
 	if err != nil {
 		return nil, fmt.Errorf("preparing OS upgrade plans: %w", err)
 	}
@@ -194,7 +411,7 @@ func (r *OSReconciler) holdWorkerPlan(ctx context.Context, wkPlan *upgradecattle
 // The Plan is created together with the first upgrade Plan and not again once the upgrade Plans exist, so that
 // a Plan that someone removed stays removed. Its status is not looked at: a node on which the pull in advance
 // did not work pulls the image in the prepare step of its upgrade job, as it would without this Plan.
-func (r *OSReconciler) ensurePrePull(ctx context.Context, config *upgrade.Config) error {
+func (r *OSReconciler) ensurePrePull(ctx context.Context, config *upgrade.Config, exclude []string) error {
 	osConfig := config.OS
 	releaseName := config.ReleaseNamespacedName.Name
 
@@ -218,6 +435,8 @@ func (r *OSReconciler) ensurePrePull(ctx context.Context, config *upgrade.Config
 	}
 
 	prePull := plan.OSPrePull(releaseName, osConfig.Image, osConfig.Version, config.ReleaseVersion, kubernetesImage)
+	// A node that runs the image of the release has no use for it.
+	plan.ExcludeNodes(prePull, exclude)
 	if err := r.Create(ctx, prePull); err != nil && !apierrors.IsAlreadyExists(err) {
 		return fmt.Errorf("creating plan %q: %w", prePull.Name, err)
 	}
@@ -263,7 +482,9 @@ func combinePlanStatus(combined, status *upgrade.PhaseStatus) *upgrade.PhaseStat
 //
 // With the one pass option, and as long as a node does not run the Kubernetes version of the release, the plans also bring
 // the nodes to that version and the returned flag is set: the worker plan then has to wait for the control plane plan.
-func (r *OSReconciler) preparePlans(ctx context.Context, config *upgrade.Config) ([]*upgradecattlev1.Plan, []corev1.Node, bool, error) {
+//
+// exclude names, by hostname, the nodes that already run the operating system image of the release: no plan selects them.
+func (r *OSReconciler) preparePlans(ctx context.Context, config *upgrade.Config, exclude []string) ([]*upgradecattlev1.Plan, []corev1.Node, bool, error) {
 	osConfig := config.OS
 
 	allNodes := &corev1.NodeList{}
@@ -298,6 +519,8 @@ func (r *OSReconciler) preparePlans(ctx context.Context, config *upgrade.Config)
 
 	rollout(config).Apply(cpPlan, true)
 	rollout(config).Apply(wkPlan, false)
+	plan.ExcludeNodes(cpPlan, exclude)
+	plan.ExcludeNodes(wkPlan, exclude)
 
 	// A worker plan that has been created stays part of the phase when the cluster has no worker nodes
 	// at the moment, e.g. because the only worker failed its upgrade and is being replaced. The phase

@@ -22,6 +22,7 @@ import (
 	_ "embed"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"text/template"
@@ -73,6 +74,75 @@ const OnePassAnnotation = "lifecycle.suse.com/one-pass-kubernetes"
 func IsOS(planName string) bool {
 	return strings.HasPrefix(planName, osControlPlaneBaseName+"-") || strings.HasPrefix(planName, osWorkerBaseName+"-") ||
 		strings.HasPrefix(planName, osPrePullBaseName+"-")
+}
+
+const (
+	nodeProbeBaseName = "elemental-node-probe"
+	// nodeProbeConcurrency is the number of nodes that are asked at the same time. The probe changes nothing.
+	nodeProbeConcurrency = 10
+	nodeProbeJobDeadline = 5 * time.Minute
+)
+
+// IsNodeProbe reports whether the given SUC Plan name is the name of the plan that asks the nodes which
+// operating system image they run.
+func IsNodeProbe(planName string) bool {
+	return strings.HasPrefix(planName, nodeProbeBaseName+"-")
+}
+
+// NodeProbeName returns the name of the probe plan of the given release version.
+func NodeProbeName(releaseVersion string) string {
+	return fmt.Sprintf("%s-%s", nodeProbeBaseName, lifecyclev1alpha1.SanitizeVersion(releaseVersion))
+}
+
+// NodeProbe builds a SUC Plan that asks every node from which operating system image its running system was
+// deployed, without changing the node: it is neither cordoned nor drained, and nothing is written on it.
+//
+// The plan runs the Lifecycle Manager's own image (lcmImage) with the probe subcommand: the image is small, the
+// node that runs the Lifecycle Manager has it, and a node built from the node image of a release has it preloaded.
+// SUC mounts the host's filesystem at /host for the container. The answer is the termination message of the
+// container (internal/nodeprobe), which the controller reads from the pod.
+func NodeProbe(releaseName, releaseVersion, lcmImage string, command []string) *upgradecattlev1.Plan {
+	p := basePlan(NodeProbeName(releaseVersion), false, nodeProbeJobDeadline)
+	// Without a drain the base plan cordons the node, which a node that is only asked must not be.
+	p.Spec.Cordon = false
+	p.Labels = map[string]string{
+		lifecyclev1alpha1.ReleaseNameLabel:    releaseName,
+		lifecyclev1alpha1.ReleaseVersionLabel: lifecyclev1alpha1.SanitizeVersion(releaseVersion),
+	}
+	p.Spec.Version = lifecyclev1alpha1.SanitizeVersion(releaseVersion)
+	p.Spec.Concurrency = nodeProbeConcurrency
+	p.Spec.NodeSelector = &metav1.LabelSelector{
+		MatchExpressions: []metav1.LabelSelectorRequirement{
+			{
+				Key:      hostnameLabel,
+				Operator: metav1.LabelSelectorOpExists,
+			},
+		},
+	}
+	root, privileged := int64(0), true
+	p.Spec.Upgrade = &upgradecattlev1.ContainerSpec{
+		Image:   lcmImage,
+		Command: command,
+		// The files that are read belong to root on the host; the image of the Lifecycle Manager runs as another user.
+		SecurityContext: &corev1.SecurityContext{RunAsUser: &root, Privileged: &privileged},
+	}
+	return p
+}
+
+// ExcludeNodes narrows the node selector of a plan so that SUC does not cordon, drain and run a job on the nodes
+// with the given hostnames. The plan is not changed when there are none.
+func ExcludeNodes(p *upgradecattlev1.Plan, hostnames []string) {
+	if len(hostnames) == 0 || p.Spec.NodeSelector == nil {
+		return
+	}
+
+	values := slices.Clone(hostnames)
+	slices.Sort(values)
+	p.Spec.NodeSelector.MatchExpressions = append(p.Spec.NodeSelector.MatchExpressions, metav1.LabelSelectorRequirement{
+		Key:      hostnameLabel,
+		Operator: metav1.LabelSelectorOpNotIn,
+		Values:   values,
+	})
 }
 
 // IsOSPrePull reports whether the given SUC Plan name is the name of the plan that only pulls the OS image in advance.

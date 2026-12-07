@@ -44,6 +44,7 @@ import (
 	lifecyclev1alpha1 "github.com/suse/elemental-lifecycle-manager/api/v1alpha1"
 	"github.com/suse/elemental-lifecycle-manager/internal/controller"
 	"github.com/suse/elemental-lifecycle-manager/internal/helm"
+	"github.com/suse/elemental-lifecycle-manager/internal/nodeprobe"
 	"github.com/suse/elemental-lifecycle-manager/internal/preflight"
 	"github.com/suse/elemental-lifecycle-manager/internal/release"
 	"github.com/suse/elemental-lifecycle-manager/internal/upgrade"
@@ -68,6 +69,12 @@ func init() {
 
 // nolint:gocyclo
 func main() {
+	// The same binary is the probe that a plan runs on every node, see internal/nodeprobe.
+	if len(os.Args) > 1 && os.Args[1] == nodeprobe.Subcommand {
+		nodeprobe.Run("/host")
+		return
+	}
+
 	var metricsAddr string
 	var metricsCertPath, metricsCertName, metricsCertKey string
 	var webhookCertPath, webhookCertName, webhookCertKey string
@@ -246,6 +253,10 @@ func main() {
 
 	osReconciler := reconcilers.NewOSReconciler(k8sClient, sucPlanReconciler)
 	osReconciler.PackagedComponents = packagedComponentsHandler
+	// Without the image of this process the nodes can not be asked, and every node is visited as before.
+	osReconciler.ProbeImage = os.Getenv("LCM_IMAGE")
+	// The role of the Lifecycle Manager lets it list pods, not watch them: no cache.
+	osReconciler.PodReader = mgr.GetAPIReader()
 	if err := (&controller.ReleaseReconciler{
 		Client:             mgr.GetClient(),
 		Scheme:             mgr.GetScheme(),

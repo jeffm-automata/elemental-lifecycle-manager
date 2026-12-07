@@ -104,6 +104,13 @@ onePassUpgrade: true
 # check blocks the upgrade until its cause is gone. minFreeDiskGiB is the free space that every node must have on
 # the filesystem of its kubelet and of its container images; it is read from the kubelet through the API server,
 # which needs the permission to get nodes/proxy (templates/rbac.yaml).
+# Before the operating system of any node is upgraded, every node is asked which operating system image it runs,
+# by a plan that neither cordons nor drains and runs the image of the Lifecycle Manager itself. A node that runs
+# the image of the release already gets no upgrade job; when all do, the phase ends without a visit to any node.
+# Off: every node is cordoned and visited by an upgrade job, which then finds out the same.
+nodeProbe:
+  enabled: true
+
 preflight:
   enabled: true
   minFreeDiskGiB: 5

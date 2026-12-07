@@ -64,6 +64,17 @@ func (c *ManifestCache) Set(ctx context.Context, namespace, version string, mani
 	return c.set(ctx, namespace, version, string(data))
 }
 
+// GetValue returns a value that the controller keeps beside the manifests, and whether it was present.
+// The key must not be a release version: those hold manifests.
+func (c *ManifestCache) GetValue(ctx context.Context, namespace, key string) (string, bool, error) {
+	return c.get(ctx, namespace, key)
+}
+
+// SetValue stores a value beside the manifests, see GetValue.
+func (c *ManifestCache) SetValue(ctx context.Context, namespace, key, value string) error {
+	return c.set(ctx, namespace, key, value)
+}
+
 // get returns the value stored under key, and whether it was present.
 func (c *ManifestCache) get(ctx context.Context, namespace, key string) (string, bool, error) {
 	configMap := &corev1.ConfigMap{}

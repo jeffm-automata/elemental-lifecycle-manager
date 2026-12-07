@@ -18,11 +18,8 @@ limitations under the License.
 package release
 
 import (
-	"archive/tar"
 	"context"
-	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"runtime"
 	"strings"
@@ -30,7 +27,6 @@ import (
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
-	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/suse/elemental/v3/pkg/manifest/resolver"
 	"github.com/suse/elemental/v3/pkg/manifest/source"
@@ -48,8 +44,6 @@ func (s sourceReader) Read(m *source.ReleaseManifestSource) ([]byte, error) {
 
 // ReadURI fetches the OCI image at imageRef and returns the contents of its release manifest file.
 func (s sourceReader) ReadURI(imageRef string) ([]byte, error) {
-	const manifestPath = "release_manifest.yaml"
-
 	ref, err := name.ParseReference(imageRef)
 	if err != nil {
 		return nil, fmt.Errorf("parsing image reference %s: %w", imageRef, err)
@@ -65,29 +59,7 @@ func (s sourceReader) ReadURI(imageRef string) ([]byte, error) {
 		return nil, fmt.Errorf("fetching remote image %s: %w", imageRef, err)
 	}
 
-	imageReadCloser := mutate.Extract(img)
-	defer func() {
-		_ = imageReadCloser.Close()
-	}()
-
-	tarReader := tar.NewReader(imageReadCloser)
-	for {
-		header, err := tarReader.Next()
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return nil, fmt.Errorf("manifest file not found in image at path: %s", manifestPath)
-			}
-			return nil, fmt.Errorf("reading tar stream: %w", err)
-		}
-
-		if header.Name == manifestPath {
-			manifestData, err := io.ReadAll(tarReader)
-			if err != nil {
-				return nil, fmt.Errorf("reading manifest file contents: %w", err)
-			}
-			return manifestData, nil
-		}
-	}
+	return extractReleaseManifest(img)
 }
 
 // ReadRawCoreManifest reads the image at imageRef and returns the raw core platform manifest.

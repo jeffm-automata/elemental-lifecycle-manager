@@ -55,6 +55,40 @@ const (
 	// ConditionHelmChartsUpgraded indicates the status of Helm chart upgrade.
 	// Pending -> InProgress -> Succeeded/Failed
 	ConditionHelmChartsUpgraded = "HelmChartsUpgraded"
+	// ConditionPreflightPassed indicates the outcome of the checks that run before an upgrade changes anything.
+	// True when no check failed. False with reason Failed while a check fails: the upgrade does not start,
+	// the checks are repeated, and the upgrade starts by itself once they pass. The details are in status.preflight.
+	ConditionPreflightPassed = "PreflightPassed"
+)
+
+// WithdrawnAnnotation marks a release as withdrawn by whoever publishes it: an annotation of the OCI manifest
+// (or index) of the release manifest image. The value is the reason. A withdrawn release stays in its registry,
+// so that clusters which run it keep working, and is refused as an upgrade target.
+// The release catalog uses the same key on its AvailableRelease resources.
+const WithdrawnAnnotation = "lifecycle.suse.com/withdrawn"
+
+// Names of the checks that run before an upgrade.
+const (
+	// PreflightCheckUpgradePath: the target is not a downgrade, not a release of another line, not withdrawn
+	// and does not skip a Kubernetes minor version.
+	PreflightCheckUpgradePath = "UpgradePath"
+	// PreflightCheckRegistryReachable: the release manifest and the images the nodes pull for the upgrade can be read.
+	PreflightCheckRegistryReachable = "RegistryReachable"
+	// PreflightCheckNodeDiskSpace: no node reports disk pressure, and every node has the required free space.
+	PreflightCheckNodeDiskSpace = "NodeDiskSpace"
+)
+
+// PreflightCheckState is the outcome of one check.
+// +kubebuilder:validation:Enum=Passed;Failed;Unknown
+type PreflightCheckState string
+
+const (
+	// PreflightPassed: the check was made and found nothing.
+	PreflightPassed PreflightCheckState = "Passed"
+	// PreflightFailed: the check was made and blocks the upgrade.
+	PreflightFailed PreflightCheckState = "Failed"
+	// PreflightUnknown: the check could not be made. It does not block the upgrade.
+	PreflightUnknown PreflightCheckState = "Unknown"
 )
 
 // Condition reasons for Release status.
@@ -176,12 +210,71 @@ type SecretValueSource struct {
 	Keys []string `json:"keys"`
 }
 
+// PreflightCheck is the outcome of one check that ran before an upgrade.
+type PreflightCheck struct {
+	// Name of the check: UpgradePath, RegistryReachable or NodeDiskSpace.
+	Name string `json:"name"`
+	// State is Passed, Failed (blocks the upgrade) or Unknown (the check could not be made; does not block).
+	State PreflightCheckState `json:"state"`
+	// Message says what was checked and, for a failed check, what is wrong, in one or more sentences.
+	// +optional
+	Message string `json:"message,omitempty"`
+}
+
+// PreflightStatus is the outcome of the checks that ran before the upgrade to a version.
+type PreflightStatus struct {
+	// Version is the release version that the checks were made for.
+	Version string `json:"version"`
+	// Passed is false when at least one check failed. The upgrade does not start while it is false.
+	Passed bool `json:"passed"`
+	// CheckedAt is the time of the last run of the checks.
+	// +optional
+	CheckedAt *metav1.Time `json:"checkedAt,omitempty"`
+	// Checks holds the outcome of every check.
+	// +optional
+	Checks []PreflightCheck `json:"checks,omitempty"`
+}
+
+// ReleaseProgress says how far the upgrade to spec.version has come.
+//
+// Percent is computed in one way: every node counts two steps (its operating system and its Kubernetes
+// distribution are on the target), and the Lifecycle Manager upgrade, the priority charts and the remaining
+// charts count one step each. Percent is the share of finished steps, rounded down; it is 100 only when the
+// release is applied. While the configuration of the components alone is reconciled, the nodes count no step.
+// Within one generation of the Release, Percent and NodesUpgraded do not go back.
+type ReleaseProgress struct {
+	// Percent of the upgrade that is done, 0 to 100.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=100
+	Percent int32 `json:"percent"`
+	// NodesUpgraded is the number of nodes that run both the operating system and the Kubernetes version of the release.
+	NodesUpgraded int32 `json:"nodesUpgraded"`
+	// NodesTotal is the number of nodes of the cluster.
+	NodesTotal int32 `json:"nodesTotal"`
+	// Phase is the step the upgrade is at: Preflight, LCM, ManifestResolved, PriorityHelmCharts, OS, Kubernetes,
+	// HelmCharts, or Done.
+	// +optional
+	Phase string `json:"phase,omitempty"`
+	// CurrentNodes names the nodes that an upgrade job is running on right now.
+	// +optional
+	CurrentNodes []string `json:"currentNodes,omitempty"`
+	// Summary is the same as one sentence, e.g. "2 of 5 nodes upgraded (46%), phase OS".
+	// +optional
+	Summary string `json:"summary,omitempty"`
+}
+
 // ReleaseStatus defines the observed state of Release
 type ReleaseStatus struct {
 	// Version is the release version that is currently applied on the environment.
 	Version string `json:"version"`
 	// Conditions represent the current state of the release upgrade.
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+	// Preflight is the outcome of the checks that run before an upgrade changes anything.
+	// +optional
+	Preflight *PreflightStatus `json:"preflight,omitempty"`
+	// Progress says how far the upgrade to spec.version has come.
+	// +optional
+	Progress *ReleaseProgress `json:"progress,omitempty"`
 	// ObservedGeneration is the latest generation observed by the controller. Meant for internal use only.
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 }

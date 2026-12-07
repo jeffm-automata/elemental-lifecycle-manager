@@ -202,6 +202,92 @@ spec:
                   by the controller. Meant for internal use only.
                 format: int64
                 type: integer
+              preflight:
+                description: Preflight is the outcome of the checks that run before
+                  an upgrade changes anything.
+                properties:
+                  checkedAt:
+                    description: CheckedAt is the time of the last run of the checks.
+                    format: date-time
+                    type: string
+                  checks:
+                    description: Checks holds the outcome of every check.
+                    items:
+                      description: PreflightCheck is the outcome of one check that
+                        ran before an upgrade.
+                      properties:
+                        message:
+                          description: Message says what was checked and, for a failed
+                            check, what is wrong, in one or more sentences.
+                          type: string
+                        name:
+                          description: 'Name of the check: UpgradePath, RegistryReachable
+                            or NodeDiskSpace.'
+                          type: string
+                        state:
+                          description: State is Passed, Failed (blocks the upgrade)
+                            or Unknown (the check could not be made; does not block).
+                          enum:
+                          - Passed
+                          - Failed
+                          - Unknown
+                          type: string
+                      required:
+                      - name
+                      - state
+                      type: object
+                    type: array
+                  passed:
+                    description: Passed is false when at least one check failed. The
+                      upgrade does not start while it is false.
+                    type: boolean
+                  version:
+                    description: Version is the release version that the checks were
+                      made for.
+                    type: string
+                required:
+                - passed
+                - version
+                type: object
+              progress:
+                description: Progress says how far the upgrade to spec.version has
+                  come.
+                properties:
+                  currentNodes:
+                    description: CurrentNodes names the nodes that an upgrade job
+                      is running on right now.
+                    items:
+                      type: string
+                    type: array
+                  nodesTotal:
+                    description: NodesTotal is the number of nodes of the cluster.
+                    format: int32
+                    type: integer
+                  nodesUpgraded:
+                    description: NodesUpgraded is the number of nodes that run both
+                      the operating system and the Kubernetes version of the release.
+                    format: int32
+                    type: integer
+                  percent:
+                    description: Percent of the upgrade that is done, 0 to 100.
+                    format: int32
+                    maximum: 100
+                    minimum: 0
+                    type: integer
+                  phase:
+                    description: |-
+                      Phase is the step the upgrade is at: Preflight, LCM, ManifestResolved, PriorityHelmCharts, OS, Kubernetes,
+                      HelmCharts, or Done.
+                    type: string
+                  summary:
+                    description: Summary is the same as one sentence, e.g. "2 of 5
+                      nodes upgraded (46%), phase OS".
+                    type: string
+                required:
+                - nodesTotal
+                - nodesUpgraded
+                - percent
+                type: object
               version:
                 description: Version is the release version that is currently applied
                   on the environment.

@@ -30,15 +30,16 @@ rules:
 - apiGroups:
   - ""
   resources:
-  - pods
-  verbs:
-  - list
-- apiGroups:
-  - ""
-  resources:
+  - nodes/proxy
   - pods/log
   verbs:
   - get
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  verbs:
+  - list
 - apiGroups:
   - ""
   resources:

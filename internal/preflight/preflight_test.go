@@ -1,0 +1,264 @@
+/*
+Copyright © 2026 SUSE LLC
+SPDX-License-Identifier: Apache-2.0
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package preflight
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	lifecyclev1alpha1 "github.com/suse/elemental-lifecycle-manager/api/v1alpha1"
+	"github.com/suse/elemental-lifecycle-manager/internal/release"
+	"github.com/suse/elemental-lifecycle-manager/internal/upgrade/reconcilers/testutil"
+)
+
+const (
+	testRegistry = "registry.example.com/e3p/rke2-manifest"
+	testOSImage  = "registry.example.com/e3p/os:16.1-79.18"
+)
+
+func node(name, kubelet string, diskPressure bool) *corev1.Node {
+	status := corev1.ConditionFalse
+	if diskPressure {
+		status = corev1.ConditionTrue
+	}
+	return &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Status: corev1.NodeStatus{
+			NodeInfo:   corev1.NodeSystemInfo{KubeletVersion: kubelet},
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeDiskPressure, Status: status}},
+		},
+	}
+}
+
+func testRelease(target, applied string) *lifecyclev1alpha1.Release {
+	return &lifecyclev1alpha1.Release{
+		ObjectMeta: metav1.ObjectMeta{Name: "platform", Namespace: "elemental-system"},
+		Spec:       lifecyclev1alpha1.ReleaseSpec{Version: target, Registry: testRegistry},
+		Status:     lifecyclev1alpha1.ReleaseStatus{Version: applied},
+	}
+}
+
+func goodFacts(_ context.Context, registry, version string) (*release.Facts, error) {
+	return &release.Facts{Registry: registry, Version: version, Lineage: "suse-core", KubernetesVersion: "v1.37.2+rke2r1", OSImage: testOSImage}, nil
+}
+
+func free(gib float64) func(context.Context, string) (*FilesystemStats, error) {
+	return func(context.Context, string) (*FilesystemStats, error) {
+		return &FilesystemStats{NodeAvailableBytes: int64(gib * float64(1<<30)), NodeCapacityBytes: 40 << 30}, nil
+	}
+}
+
+func checker(objects ...client.Object) *Checker {
+	return &Checker{
+		Client:         testutil.NewFakeClient(testutil.NewTestScheme(), objects...),
+		ReadFacts:      goodFacts,
+		ImageReachable: func(context.Context, string) error { return nil },
+		NodeFilesystem: free(20),
+		Now:            func() time.Time { return time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC) },
+	}
+}
+
+func find(t *testing.T, status *lifecyclev1alpha1.PreflightStatus, name string) lifecyclev1alpha1.PreflightCheck {
+	t.Helper()
+
+	for _, c := range status.Checks {
+		if c.Name == name {
+			return c
+		}
+	}
+	t.Fatalf("no check %s in %+v", name, status.Checks)
+	return lifecyclev1alpha1.PreflightCheck{}
+}
+
+func expect(t *testing.T, c lifecyclev1alpha1.PreflightCheck, state lifecyclev1alpha1.PreflightCheckState, says ...string) {
+	t.Helper()
+
+	if c.State != state {
+		t.Errorf("check %s is %s, want %s (%s)", c.Name, c.State, state, c.Message)
+	}
+	for _, text := range says {
+		if !strings.Contains(c.Message, text) {
+			t.Errorf("check %s: expected %q in %q", c.Name, text, c.Message)
+		}
+	}
+}
+
+func TestAllChecksPass(t *testing.T) {
+	c := checker(node("cp1", "v1.37.1+rke2r1", false), node("worker1", "v1.37.1+rke2r1", false))
+
+	status := c.Run(context.Background(), testRelease("1.37.2-32.1", ""))
+
+	if !status.Passed || status.Version != "1.37.2-32.1" || status.CheckedAt == nil || len(status.Checks) != 3 {
+		t.Fatalf("unexpected outcome %+v", status)
+	}
+	expect(t, find(t, status, lifecyclev1alpha1.PreflightCheckUpgradePath), lifecyclev1alpha1.PreflightPassed, "is a valid upgrade from what the nodes run")
+	expect(t, find(t, status, lifecyclev1alpha1.PreflightCheckRegistryReachable), lifecyclev1alpha1.PreflightPassed, testRegistry+":1.37.2-32.1", testOSImage)
+	expect(t, find(t, status, lifecyclev1alpha1.PreflightCheckNodeDiskSpace), lifecyclev1alpha1.PreflightPassed, "No node of 2 reports disk pressure", "at least 5.0 GiB free")
+	if Summary(status) != "All checks passed" {
+		t.Errorf("summary: %s", Summary(status))
+	}
+}
+
+func TestRegistryDown(t *testing.T) {
+	c := checker(node("cp1", "v1.37.1+rke2r1", false))
+	c.ReadFacts = func(context.Context, string, string) (*release.Facts, error) {
+		return nil, errors.New("fetching remote image: dial tcp 192.168.123.232:5000: connect: no route to host")
+	}
+
+	status := c.Run(context.Background(), testRelease("1.37.2-32.1", "1.37.2-30.1"))
+
+	if status.Passed {
+		t.Fatal("an unreadable release manifest must block the upgrade")
+	}
+	expect(t, find(t, status, lifecyclev1alpha1.PreflightCheckRegistryReachable), lifecyclev1alpha1.PreflightFailed,
+		"The release manifest "+testRegistry+":1.37.2-32.1 can not be read", "no route to host")
+	// Not known is not the same as wrong.
+	expect(t, find(t, status, lifecyclev1alpha1.PreflightCheckUpgradePath), lifecyclev1alpha1.PreflightUnknown, "could not be checked")
+	if s := Summary(status); !strings.HasPrefix(s, "The upgrade does not start: RegistryReachable:") {
+		t.Errorf("summary: %s", s)
+	}
+}
+
+func TestOSImageNotReadableFromThePodDoesNotBlock(t *testing.T) {
+	c := checker(node("cp1", "v1.37.1+rke2r1", false))
+	c.ImageReachable = func(context.Context, string) error { return errors.New("connection refused") }
+
+	status := c.Run(context.Background(), testRelease("1.37.2-32.1", ""))
+
+	if !status.Passed {
+		t.Fatal("the nodes may reach the image through a mirror: this must not block")
+	}
+	expect(t, find(t, status, lifecyclev1alpha1.PreflightCheckRegistryReachable), lifecyclev1alpha1.PreflightUnknown, testOSImage, "registry mirror")
+	if s := Summary(status); s != "No check failed. Could not be checked: RegistryReachable" {
+		t.Errorf("summary: %s", s)
+	}
+}
+
+func TestFullDisk(t *testing.T) {
+	c := checker(node("cp1", "v1.37.1+rke2r1", false), node("worker1", "v1.37.1+rke2r1", false), node("worker2", "v1.37.1+rke2r1", false))
+	c.NodeFilesystem = func(_ context.Context, name string) (*FilesystemStats, error) {
+		if name == "worker2" {
+			return &FilesystemStats{NodeAvailableBytes: 300 << 20, NodeCapacityBytes: 40 << 30}, nil
+		}
+		return &FilesystemStats{NodeAvailableBytes: 20 << 30, NodeCapacityBytes: 40 << 30}, nil
+	}
+
+	status := c.Run(context.Background(), testRelease("1.37.2-32.1", ""))
+
+	if status.Passed {
+		t.Fatal("a node without free space must block the upgrade")
+	}
+	disk := find(t, status, lifecyclev1alpha1.PreflightCheckNodeDiskSpace)
+	expect(t, disk, lifecyclev1alpha1.PreflightFailed, "node worker2 has 0.3 GiB free on its filesystem, an upgrade needs 5.0 GiB")
+	if strings.Contains(disk.Message, "cp1") || strings.Contains(disk.Message, "worker1") {
+		t.Errorf("only the node that is short of space is named: %s", disk.Message)
+	}
+}
+
+func TestDiskPressureAndImageFilesystem(t *testing.T) {
+	c := checker(node("cp1", "v1.37.1+rke2r1", true), node("worker1", "v1.37.1+rke2r1", false))
+	small := int64(1 << 30)
+	c.NodeFilesystem = func(context.Context, string) (*FilesystemStats, error) {
+		return &FilesystemStats{NodeAvailableBytes: 20 << 30, ImageAvailableBytes: &small}, nil
+	}
+	c.MinFreeDiskBytes = 2 << 30
+
+	disk := find(t, c.Run(context.Background(), testRelease("1.37.2-32.1", "")), lifecyclev1alpha1.PreflightCheckNodeDiskSpace)
+
+	expect(t, disk, lifecyclev1alpha1.PreflightFailed, "node cp1 reports disk pressure",
+		"node worker1 has 1.0 GiB free on the filesystem of its container images, an upgrade needs 2.0 GiB")
+}
+
+func TestFreeSpaceNotReadableDoesNotBlock(t *testing.T) {
+	c := checker(node("cp1", "v1.37.1+rke2r1", false))
+	c.NodeFilesystem = func(context.Context, string) (*FilesystemStats, error) {
+		return nil, errors.New(`nodes "cp1" is forbidden: cannot get resource "nodes/proxy"`)
+	}
+
+	status := c.Run(context.Background(), testRelease("1.37.2-32.1", ""))
+
+	if !status.Passed {
+		t.Fatal("a check that could not be made does not block")
+	}
+	expect(t, find(t, status, lifecyclev1alpha1.PreflightCheckNodeDiskSpace), lifecyclev1alpha1.PreflightUnknown, "No node reports disk pressure", "nodes/proxy")
+
+	c.NodeFilesystem = nil
+	expect(t, find(t, c.Run(context.Background(), testRelease("1.37.2-32.1", "")), lifecyclev1alpha1.PreflightCheckNodeDiskSpace),
+		lifecyclev1alpha1.PreflightPassed, "the free space is not read")
+}
+
+func TestInvalidUpgradePath(t *testing.T) {
+	tests := []struct {
+		name  string
+		facts release.Facts
+		node  string
+		says  string
+	}{
+		{"another line", release.Facts{Lineage: "suse-core-k3s", KubernetesVersion: "v1.37.2+k3s1"}, "v1.37.1+rke2r1", "another line of releases"},
+		{"withdrawn", release.Facts{Lineage: "suse-core", KubernetesVersion: "v1.37.2+rke2r1", Withdrawn: true, WithdrawnReason: "Defective: broken"}, "v1.37.1+rke2r1", "withdrawn by its publisher and can not be applied: Defective: broken"},
+		{"downgrade", release.Facts{Lineage: "suse-core", KubernetesVersion: "v1.37.1+rke2r1"}, "v1.37.2+rke2r1", "downgrade refused"},
+		{"skipped minor", release.Facts{Lineage: "suse-core", KubernetesVersion: "v1.39.0+rke2r1"}, "v1.37.2+rke2r1", "may not skip a Kubernetes minor version"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := checker(node("cp1", tt.node, false))
+			c.ReadFacts = func(_ context.Context, registry, version string) (*release.Facts, error) {
+				facts := tt.facts
+				facts.Registry, facts.Version, facts.OSImage = registry, version, testOSImage
+				return &facts, nil
+			}
+
+			status := c.Run(context.Background(), testRelease("1.37.2-32.1", ""))
+
+			if status.Passed {
+				t.Fatal("an invalid upgrade path must block the upgrade")
+			}
+			expect(t, find(t, status, lifecyclev1alpha1.PreflightCheckUpgradePath), lifecyclev1alpha1.PreflightFailed,
+				"Release 1.37.2-32.1 is not a valid upgrade for this cluster", tt.says)
+			// The registry answered, and the disks are fine: only what is wrong is reported as failed.
+			expect(t, find(t, status, lifecyclev1alpha1.PreflightCheckRegistryReachable), lifecyclev1alpha1.PreflightPassed)
+			expect(t, find(t, status, lifecyclev1alpha1.PreflightCheckNodeDiskSpace), lifecyclev1alpha1.PreflightPassed)
+		})
+	}
+}
+
+func TestParseKubeletSummary(t *testing.T) {
+	stats, err := ParseKubeletSummary([]byte(`{"node":{"nodeName":"cp1","fs":{"availableBytes":21474836480,"capacityBytes":42949672960},
+		"runtime":{"imageFs":{"availableBytes":1073741824}}},"pods":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.NodeAvailableBytes != 20<<30 || stats.NodeCapacityBytes != 40<<30 || stats.ImageAvailableBytes == nil || *stats.ImageAvailableBytes != 1<<30 {
+		t.Errorf("unexpected stats %+v", stats)
+	}
+
+	if _, err = ParseKubeletSummary([]byte(`{"node":{}}`)); err == nil {
+		t.Error("a summary without the node filesystem is an error, not zero free space")
+	}
+	if _, err = ParseKubeletSummary([]byte(`not json`)); err == nil {
+		t.Error("expected an error")
+	}
+}

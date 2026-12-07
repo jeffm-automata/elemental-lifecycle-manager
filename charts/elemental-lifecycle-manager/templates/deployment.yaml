@@ -68,6 +68,12 @@ spec:
             - name: ELEMENTAL_UPGRADE_ONE_PASS
               value: "true"
             {{- end }}
+            {{- if not .Values.preflight.enabled }}
+            - name: ELEMENTAL_PREFLIGHT
+              value: "false"
+            {{- end }}
+            - name: ELEMENTAL_PREFLIGHT_MIN_FREE_DISK_GIB
+              value: {{ .Values.preflight.minFreeDiskGiB | quote }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

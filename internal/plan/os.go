@@ -75,6 +75,20 @@ func IsOS(planName string) bool {
 		strings.HasPrefix(planName, osPrePullBaseName+"-")
 }
 
+// IsOSPrePull reports whether the given SUC Plan name is the name of the plan that only pulls the OS image in advance.
+func IsOSPrePull(planName string) bool {
+	return strings.HasPrefix(planName, osPrePullBaseName+"-")
+}
+
+// OSPlanName returns the name of the OS upgrade plan of the control plane nodes, or of the worker nodes,
+// for the given OS version.
+func OSPlanName(osVersion string, controlPlane bool) string {
+	if controlPlane {
+		return osControlPlaneName(osVersion)
+	}
+	return osWorkerName(osVersion)
+}
+
 // osPrePullName returns the full plan name for the given version.
 func osPrePullName(version string) string {
 	return fmt.Sprintf("%s-%s", osPrePullBaseName, lifecyclev1alpha1.SanitizeVersion(version))

@@ -143,6 +143,12 @@ func updateAppliedCondition(release *lifecyclev1alpha1.Release, phases []upgrade
 		conditionTypes = append(conditionTypes, phase.ConditionType())
 	}
 
+	// The checks before an upgrade count only where they were made: a Release that is reconciled without them,
+	// or for its component configuration alone, has no such condition.
+	if apimeta.FindStatusCondition(release.Status.Conditions, lifecyclev1alpha1.ConditionPreflightPassed) != nil {
+		conditionTypes = append([]string{lifecyclev1alpha1.ConditionPreflightPassed}, conditionTypes...)
+	}
+
 	allSucceeded := true
 	var failedCondition, inProgressCondition string
 
@@ -167,6 +173,11 @@ func updateAppliedCondition(release *lifecyclev1alpha1.Release, phases []upgrade
 	case allSucceeded:
 		setCondition(release, lifecyclev1alpha1.ConditionApplied, metav1.ConditionTrue,
 			lifecyclev1alpha1.UpgradeSucceeded, "All upgrade phases completed successfully")
+	case failedCondition == lifecyclev1alpha1.ConditionPreflightPassed:
+		// Nothing was changed: say why the upgrade does not start, not only that something failed.
+		cond := apimeta.FindStatusCondition(release.Status.Conditions, failedCondition)
+		setCondition(release, lifecyclev1alpha1.ConditionApplied, metav1.ConditionFalse,
+			lifecyclev1alpha1.UpgradeFailed, fmt.Sprintf("Pre-flight checks failed, nothing was changed. %s", cond.Message))
 	case failedCondition != "":
 		setCondition(release, lifecyclev1alpha1.ConditionApplied, metav1.ConditionFalse,
 			lifecyclev1alpha1.UpgradeFailed, fmt.Sprintf("%s failed", failedCondition))
@@ -174,4 +185,15 @@ func updateAppliedCondition(release *lifecyclev1alpha1.Release, phases []upgrade
 		setCondition(release, lifecyclev1alpha1.ConditionApplied, metav1.ConditionFalse,
 			lifecyclev1alpha1.UpgradeInProgress, fmt.Sprintf("%s is in progress", inProgressCondition))
 	}
+}
+
+// upgradeStarted reports whether a phase of the upgrade pipeline has got past waiting for its turn.
+func upgradeStarted(release *lifecyclev1alpha1.Release, phases []upgrade.Phase) bool {
+	for _, phase := range phases {
+		cond := apimeta.FindStatusCondition(release.Status.Conditions, phase.ConditionType())
+		if cond != nil && cond.Reason != lifecyclev1alpha1.UpgradePending {
+			return true
+		}
+	}
+	return false
 }

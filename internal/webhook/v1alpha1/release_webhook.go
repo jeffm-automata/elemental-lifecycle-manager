@@ -20,6 +20,7 @@ package v1alpha1
 import (
 	"context"
 	"fmt"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
@@ -33,7 +34,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	lifecyclev1alpha1 "github.com/suse/elemental-lifecycle-manager/api/v1alpha1"
+	"github.com/suse/elemental-lifecycle-manager/internal/release"
 	"github.com/suse/elemental-lifecycle-manager/internal/upgrade/reconcilers"
+	"github.com/suse/elemental-lifecycle-manager/internal/upgradepath"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 )
 
@@ -41,10 +44,22 @@ import (
 // log is for logging in this package.
 var releaselog = logf.Log.WithName("release-resource")
 
+// FactsReader reads what a release says about itself from its manifest image.
+type FactsReader func(ctx context.Context, registry, version string) (*release.Facts, error)
+
+// factsTimeout bounds the time that an admission request waits for the registry of the target release.
+// It must stay below the timeout of the webhook itself (10 seconds unless configured otherwise).
+const factsTimeout = 7 * time.Second
+
 // SetupWebhookWithManager registers the webhook for Release in the manager.
-func SetupWebhookWithManager(mgr ctrl.Manager) error {
+// readFacts is how the webhook learns about a target release; nil means from its registry.
+func SetupWebhookWithManager(mgr ctrl.Manager, readFacts FactsReader) error {
+	if readFacts == nil {
+		readFacts = release.ReadFacts
+	}
+
 	return ctrl.NewWebhookManagedBy(mgr, &lifecyclev1alpha1.Release{}).
-		WithValidator(&ReleaseValidator{client: mgr.GetClient()}).
+		WithValidator(&ReleaseValidator{client: mgr.GetClient(), readFacts: readFacts}).
 		Complete()
 }
 
@@ -52,6 +67,8 @@ func SetupWebhookWithManager(mgr ctrl.Manager) error {
 
 type ReleaseValidator struct {
 	client client.Client
+	// readFacts reads what the target release says about itself. Nil skips the upgrade path checks.
+	readFacts FactsReader
 }
 
 // ValidateCreate ensures that there is always a single Release resource deployed on the cluster, effectively ensuring that
@@ -83,6 +100,48 @@ func (r *ReleaseValidator) ValidateCreate(ctx context.Context, release *lifecycl
 		if err := validateHelmValuesSecret(r.client, ctx, release.Spec.ComponentConfig.Helm); err != nil {
 			return nil, err
 		}
+	}
+
+	// The first Release of a cluster: what the cluster runs is known from its nodes.
+	return r.validateUpgradePath(ctx, nil, release)
+}
+
+// validateUpgradePath refuses a target release that is not a valid upgrade for this cluster: a downgrade, a
+// release of another line, a release that its publisher withdrew, or one that skips a Kubernetes minor version.
+// Each refusal says why. oldRelease is nil for the first Release of a cluster.
+//
+// The target is looked up in its registry. When that can not be done in time the request is accepted with a
+// warning: the pre-flight of the controller applies the same rules before the upgrade changes anything, and
+// blocks it there. An admission that fails whenever a registry is slow would also block edits that have
+// nothing to do with it.
+func (r *ReleaseValidator) validateUpgradePath(ctx context.Context, oldRelease, newRelease *lifecyclev1alpha1.Release) (admission.Warnings, error) {
+	if r.readFacts == nil {
+		return nil, nil
+	}
+
+	if oldRelease != nil && oldRelease.Status.Version != "" && oldRelease.Status.Version == newRelease.Spec.Version {
+		// Not an upgrade: the applied version stays, only the configuration of its components changes.
+		return nil, nil
+	}
+
+	current, err := upgradepath.CurrentOf(ctx, r.client, oldRelease)
+	if err != nil {
+		return nil, fmt.Errorf("reading what the cluster runs: %w", err)
+	}
+
+	factsCtx, cancel := context.WithTimeout(ctx, factsTimeout)
+	defer cancel()
+
+	facts, err := r.readFacts(factsCtx, newRelease.Spec.Registry, newRelease.Spec.Version)
+	if err != nil {
+		releaselog.Info("Upgrade path not checked at admission", "version", newRelease.Spec.Version, "error", err.Error())
+		return admission.Warnings{fmt.Sprintf(
+			"the upgrade path to release %s could not be checked now (%v); it is checked again before the upgrade starts, see status.preflight",
+			newRelease.Spec.Version, err)}, nil
+	}
+
+	if refusals := upgradepath.Check(current, *facts); len(refusals) > 0 {
+		return nil, fmt.Errorf("release %s is not a valid upgrade for this cluster: %w", newRelease.Spec.Version, refusals)
 	}
 
 	return nil, nil
@@ -129,7 +188,7 @@ func (r *ReleaseValidator) ValidateUpdate(ctx context.Context, oldRelease, newRe
 		}
 	}
 
-	return nil, nil
+	return r.validateUpgradePath(ctx, oldRelease, newRelease)
 }
 
 // onlyComponentConfigDiffers reports whether the two specs are the same apart from the configuration of the

@@ -50,6 +50,7 @@ import (
 	lifecyclev1alpha1 "github.com/suse/elemental-lifecycle-manager/api/v1alpha1"
 	"github.com/suse/elemental-lifecycle-manager/internal/helm"
 	"github.com/suse/elemental-lifecycle-manager/internal/plan"
+	"github.com/suse/elemental-lifecycle-manager/internal/preflight"
 	releasecache "github.com/suse/elemental-lifecycle-manager/internal/release"
 	"github.com/suse/elemental-lifecycle-manager/internal/upgrade"
 	"github.com/suse/elemental-lifecycle-manager/internal/upgrade/reconcilers"
@@ -58,6 +59,14 @@ import (
 )
 
 const requeueInterval = 30 * time.Second
+
+// preflightRetryInterval is the time after which failed pre-flight checks are made again.
+const preflightRetryInterval = time.Minute
+
+// PreflightRunner makes the checks that run before an upgrade changes anything.
+type PreflightRunner interface {
+	Run(ctx context.Context, release *lifecyclev1alpha1.Release) *lifecyclev1alpha1.PreflightStatus
+}
 
 const (
 	// eventReasonUpgradeFailed is the reason of the events emitted when an upgrade condition fails.
@@ -91,12 +100,17 @@ type ReleaseReconciler struct {
 	// OnePassUpgrade makes in place upgrades bring a node to the operating system and the Kubernetes version
 	// of a release in one visit instead of two. Off by default.
 	OnePassUpgrade bool
+
+	// Preflight makes the checks that run before an upgrade changes anything. Optional: without it an upgrade
+	// starts unchecked, as it did before the checks existed.
+	Preflight PreflightRunner
 }
 
 // +kubebuilder:rbac:groups=lifecycle.suse.com,resources=releases,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=lifecycle.suse.com,resources=releases/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=lifecycle.suse.com,resources=releases/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=watch;list
+// +kubebuilder:rbac:groups="",resources=nodes/proxy,verbs=get
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 // +kubebuilder:rbac:groups=upgrade.cattle.io,resources=plans,verbs=get;list;watch;create;update;patch;delete
@@ -174,6 +188,9 @@ func (r *ReleaseReconciler) reconcileNormal(ctx context.Context, release *lifecy
 	if release.Status.ObservedGeneration != release.Generation {
 		release.Status.ObservedGeneration = release.Generation
 		release.Status.Conditions = nil
+		// The outcome of the checks and the progress belong to the generation that they were made for.
+		release.Status.Preflight = nil
+		release.Status.Progress = nil
 		if release.Status.Version != "" && release.Status.Version == release.Spec.Version {
 			// The Release was edited without a change of its version, which is applied: what can differ is
 			// the configuration of its components. No node is visited for that.
@@ -181,14 +198,29 @@ func (r *ReleaseReconciler) reconcileNormal(ctx context.Context, release *lifecy
 				"version", release.Spec.Version)
 			markNodePhasesApplied(release, r.Pipeline.Phases())
 		}
+		if r.Preflight != nil && !componentsOnly(release, r.Pipeline.Phases()) {
+			setCondition(release, lifecyclev1alpha1.ConditionPreflightPassed, metav1.ConditionFalse,
+				lifecyclev1alpha1.UpgradePending, "Waiting for the checks that run before the upgrade")
+		}
 		initializePendingConditions(release, r.Pipeline.Phases())
 
 		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 
-	defer updateAppliedCondition(release, r.Pipeline.Phases())
+	// config is known once the release manifest has been resolved; the progress is computed with what is known.
+	var config *upgrade.Config
+	defer func() {
+		updateAppliedCondition(release, r.Pipeline.Phases())
+		r.updateProgress(ctx, release, config)
+	}()
 
 	configOnly := componentsOnly(release, r.Pipeline.Phases())
+
+	if r.Preflight != nil && !configOnly {
+		if blocked := r.runPreflight(ctx, release); blocked {
+			return ctrl.Result{RequeueAfter: preflightRetryInterval}, nil
+		}
+	}
 
 	if !apimeta.IsStatusConditionTrue(release.Status.Conditions, upgrade.PhaseLCM.ConditionType()) {
 		status, err := r.autoUpgrade(ctx, release, configOnly)
@@ -219,8 +251,9 @@ func (r *ReleaseReconciler) reconcileNormal(ctx context.Context, release *lifecy
 	setCondition(release, lifecyclev1alpha1.ConditionManifestResolved, metav1.ConditionTrue,
 		lifecyclev1alpha1.UpgradeSucceeded, "Release manifest retrieved successfully")
 
-	config, err := r.parseUpgradeConfig(ctx, manifest, release)
+	config, err = r.parseUpgradeConfig(ctx, manifest, release)
 	if err != nil {
+		config = nil
 		if configErr, ok := errors.AsType[upgrade.ConfigError](err); ok {
 			logger.Info("Invalid upgrade configuration", "error", configErr.Error())
 
@@ -270,6 +303,42 @@ func (r *ReleaseReconciler) reconcileNormal(ctx context.Context, release *lifecy
 	}
 
 	return ctrl.Result{RequeueAfter: requeueInterval}, nil
+}
+
+// runPreflight makes the checks that run before an upgrade changes anything, unless they have passed for this
+// generation of the Release, and reports whether the upgrade is blocked by them.
+//
+// The outcome is written to status.preflight and to the PreflightPassed condition. While a check fails nothing is
+// started; the caller looks again later, so that the upgrade starts by itself when the cause is gone.
+//
+// A Lifecycle Manager that takes over an upgrade which an older version has already started on the nodes or the
+// charts does not hold it up: stopping an upgrade half way is worse than not having checked it.
+func (r *ReleaseReconciler) runPreflight(ctx context.Context, release *lifecyclev1alpha1.Release) bool {
+	if apimeta.IsStatusConditionTrue(release.Status.Conditions, lifecyclev1alpha1.ConditionPreflightPassed) {
+		return false
+	}
+
+	if upgradeStarted(release, r.Pipeline.Phases()) {
+		setCondition(release, lifecyclev1alpha1.ConditionPreflightPassed, metav1.ConditionTrue, lifecyclev1alpha1.UpgradeSkipped,
+			"The upgrade had started before a Lifecycle Manager with pre-flight checks took over; it is not held up")
+		return false
+	}
+
+	status := r.Preflight.Run(ctx, release)
+	release.Status.Preflight = status
+
+	if status == nil || status.Passed {
+		setCondition(release, lifecyclev1alpha1.ConditionPreflightPassed, metav1.ConditionTrue,
+			lifecyclev1alpha1.UpgradeSucceeded, preflight.Summary(status))
+		return false
+	}
+
+	log.FromContext(ctx).Info("Pre-flight checks failed, the upgrade does not start", "version", release.Spec.Version,
+		"reason", preflight.Summary(status))
+	setCondition(release, lifecyclev1alpha1.ConditionPreflightPassed, metav1.ConditionFalse,
+		lifecyclev1alpha1.UpgradeFailed, preflight.Summary(status))
+
+	return true
 }
 
 // autoUpgrade upgrades the LCM charts to the target release and returns the resulting LCM phase status.

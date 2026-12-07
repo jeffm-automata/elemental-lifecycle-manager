@@ -93,11 +93,20 @@ enableHTTP2: false
 # rebooted once, and starts the new Kubernetes version on the new operating system. When disabled, the
 # operating system of all nodes is upgraded first and Kubernetes in a second round over all nodes.
 #
-# CARRIED BUILD (0.3.1-e3p.3 for 1.37.2-30.1-e3p.6, 0.3.1-e3p.4 for 1.37.2-30.1-e3p.7, 0.3.1-e3p.5 for 1.37.2-30.1-e3p.8, 0.3.1-e3p.6 for 1.37.2-30.1-e3p.9, 0.3.1-e3p.7 for 1.37.2-30.1-e3p.10): on in the chart that the project serves, so that an upgrade
+# CARRIED BUILD (0.3.1-e3p.3 for 1.37.2-30.1-e3p.6, 0.3.1-e3p.4 for 1.37.2-30.1-e3p.7, 0.3.1-e3p.5 for 1.37.2-30.1-e3p.8, 0.3.1-e3p.6 for 1.37.2-30.1-e3p.9, 0.3.1-e3p.7 for 1.37.2-30.1-e3p.10 to 1.37.2-32.1-e3p.1, 0.3.1-e3p.8 with the checks before an upgrade): on in the chart that the project serves, so that an upgrade
 # to the carried release visits every node once without any action of the user. The controller itself still defaults to off
 # (ELEMENTAL_UPGRADE_ONE_PASS unset), and so does the chart on the branch agent/ONEPASS2-one-pass-per-node. Set to false for
 # the two-round upgrade.
 onePassUpgrade: true
+
+# Checks that run before an upgrade changes anything (valid upgrade path, registry reachable, free disk space on
+# the nodes). Their outcome is in the status of the Release (status.preflight, condition PreflightPassed); a failed
+# check blocks the upgrade until its cause is gone. minFreeDiskGiB is the free space that every node must have on
+# the filesystem of its kubelet and of its container images; it is read from the kubelet through the API server,
+# which needs the permission to get nodes/proxy (templates/rbac.yaml).
+preflight:
+  enabled: true
+  minFreeDiskGiB: 5
 
 extraArgs: []
 extraEnv: []

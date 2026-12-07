@@ -44,6 +44,7 @@ import (
 	lifecyclev1alpha1 "github.com/suse/elemental-lifecycle-manager/api/v1alpha1"
 	"github.com/suse/elemental-lifecycle-manager/internal/controller"
 	"github.com/suse/elemental-lifecycle-manager/internal/helm"
+	"github.com/suse/elemental-lifecycle-manager/internal/preflight"
 	"github.com/suse/elemental-lifecycle-manager/internal/release"
 	"github.com/suse/elemental-lifecycle-manager/internal/upgrade"
 	"github.com/suse/elemental-lifecycle-manager/internal/upgrade/reconcilers"
@@ -223,6 +224,26 @@ func main() {
 		setupLog.Info("In place upgrades bring a node to the operating system and Kubernetes version of a release in one pass")
 	}
 
+	// The checks before an upgrade are on unless they are switched off.
+	var preflightRunner controller.PreflightRunner
+	if enabled, err := strconv.ParseBool(os.Getenv("ELEMENTAL_PREFLIGHT")); err != nil || enabled {
+		checker := &preflight.Checker{
+			Client:         mgr.GetClient(),
+			ReadFacts:      release.ReadFacts,
+			ImageReachable: release.ImageReachable,
+		}
+		if gib, err := strconv.ParseFloat(os.Getenv("ELEMENTAL_PREFLIGHT_MIN_FREE_DISK_GIB"), 64); err == nil && gib > 0 {
+			checker.MinFreeDiskBytes = int64(gib * float64(1<<30))
+		}
+		if checker.NodeFilesystem, err = preflight.NewKubeletFilesystemReader(mgr.GetConfig()); err != nil {
+			setupLog.Error(err, "the free disk space of the nodes will not be read before an upgrade")
+			checker.NodeFilesystem = nil
+		}
+		preflightRunner = checker
+	} else {
+		setupLog.Info("The checks before an upgrade are switched off")
+	}
+
 	osReconciler := reconcilers.NewOSReconciler(k8sClient, sucPlanReconciler)
 	osReconciler.PackagedComponents = packagedComponentsHandler
 	if err := (&controller.ReleaseReconciler{
@@ -234,6 +255,7 @@ func main() {
 		HelmClient:         helmClient,
 		Recorder:           mgr.GetEventRecorder("elemental-lifecycle-manager"),
 		OnePassUpgrade:     onePassUpgrade,
+		Preflight:          preflightRunner,
 		Pipeline: upgrade.NewPipeline(
 			priorityHelmReconciler,
 			osReconciler,
@@ -251,7 +273,7 @@ func main() {
 	}
 	// nolint:goconst
 	if os.Getenv("ENABLE_WEBHOOKS") != "false" {
-		if err := webhookv1alpha1.SetupWebhookWithManager(mgr); err != nil {
+		if err := webhookv1alpha1.SetupWebhookWithManager(mgr, nil); err != nil {
 			setupLog.Error(err, "Failed to create webhook", "webhook", "Release")
 			os.Exit(1)
 		}

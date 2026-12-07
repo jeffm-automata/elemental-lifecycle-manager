@@ -396,6 +396,11 @@ func isNodeReady(node *corev1.Node) bool {
 	return false
 }
 
+// KubeletVersionMatches reports whether a node that reports the given kubelet version runs the target Kubernetes version.
+func KubeletVersionMatches(kubeletVersion, targetVersion string) bool {
+	return kubeletVersionMatches(kubeletVersion, targetVersion)
+}
+
 // kubeletVersionMatches checks if the kubelet version matches the target version.
 // Handles version format differences (e.g., "v1.30.0" vs "1.30.0").
 func kubeletVersionMatches(kubeletVersion, targetVersion string) bool {

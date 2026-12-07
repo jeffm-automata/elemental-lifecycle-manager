@@ -92,7 +92,7 @@ const (
 )
 
 // PreflightCheckState is the outcome of one check.
-// +kubebuilder:validation:Enum=Passed;Failed;Unknown
+// +kubebuilder:validation:Enum=Passed;Failed;Unknown;Pending
 type PreflightCheckState string
 
 const (
@@ -102,6 +102,9 @@ const (
 	PreflightFailed PreflightCheckState = "Failed"
 	// PreflightUnknown: the check could not be made. It does not block the upgrade.
 	PreflightUnknown PreflightCheckState = "Unknown"
+	// PreflightPending: the check has not come to a verdict yet, e.g. it waits for a second reading that agrees
+	// with the first. The upgrade does not start; the check is made again shortly.
+	PreflightPending PreflightCheckState = "Pending"
 )
 
 // Condition reasons for Release status.
@@ -237,7 +240,8 @@ type SecretValueSource struct {
 type PreflightCheck struct {
 	// Name of the check: UpgradePath, RegistryReachable or NodeDiskSpace.
 	Name string `json:"name"`
-	// State is Passed, Failed (blocks the upgrade) or Unknown (the check could not be made; does not block).
+	// State is Passed, Failed (blocks the upgrade), Unknown (the check could not be made; does not block) or
+	// Pending (no verdict yet; the upgrade waits and the check is made again shortly).
 	State PreflightCheckState `json:"state"`
 	// Message says what was checked and, for a failed check, what is wrong, in one or more sentences.
 	// +optional
@@ -248,8 +252,11 @@ type PreflightCheck struct {
 type PreflightStatus struct {
 	// Version is the release version that the checks were made for.
 	Version string `json:"version"`
-	// Passed is false when at least one check failed. The upgrade does not start while it is false.
+	// Passed is false when at least one check failed or is pending. The upgrade does not start while it is false.
 	Passed bool `json:"passed"`
+	// Pending is true when no check failed and at least one has no verdict yet.
+	// +optional
+	Pending bool `json:"pending,omitempty"`
 	// CheckedAt is the time of the last run of the checks.
 	// +optional
 	CheckedAt *metav1.Time `json:"checkedAt,omitempty"`
@@ -290,6 +297,24 @@ type ReleaseProgress struct {
 	Summary string `json:"summary,omitempty"`
 }
 
+// CatchUpStatus describes nodes that are being brought to a release that is applied already: a machine that
+// joined the cluster after the upgrade, from a node image of an older release. It is the state of those nodes,
+// not of the upgrade: the Applied condition stays True and the progress stays at 100.
+type CatchUpStatus struct {
+	// Nodes names the nodes that do not run the release yet, or that have not said what they run.
+	// +optional
+	Nodes []string `json:"nodes,omitempty"`
+	// Message says what is being done about them, in the words of the phase that does it.
+	// +optional
+	Message string `json:"message,omitempty"`
+	// Failed is set when a node could not be brought to the release.
+	// +optional
+	Failed bool `json:"failed,omitempty"`
+	// Since is the time at which the first of these nodes was noticed.
+	// +optional
+	Since *metav1.Time `json:"since,omitempty"`
+}
+
 // ReleaseStatus defines the observed state of Release
 type ReleaseStatus struct {
 	// Version is the release version that is currently applied on the environment.
@@ -302,6 +327,9 @@ type ReleaseStatus struct {
 	// Progress says how far the upgrade to spec.version has come.
 	// +optional
 	Progress *ReleaseProgress `json:"progress,omitempty"`
+	// CatchUp is set while nodes that joined after the release was applied are brought to it. Empty otherwise.
+	// +optional
+	CatchUp *CatchUpStatus `json:"catchUp,omitempty"`
 	// ObservedGeneration is the latest generation observed by the controller. Meant for internal use only.
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 }

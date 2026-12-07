@@ -60,6 +60,15 @@ func kubernetesWorkerName(version string) string {
 	return fmt.Sprintf("%s-%s", kubernetesWorkerBaseName, lifecyclev1alpha1.SanitizeVersion(version))
 }
 
+// KubernetesPlanName returns the name of the Kubernetes upgrade plan of the control plane nodes, or of the
+// worker nodes, for the given Kubernetes version.
+func KubernetesPlanName(k8sVersion string, controlPlane bool) string {
+	if controlPlane {
+		return kubernetesControlPlaneName(k8sVersion)
+	}
+	return kubernetesWorkerName(k8sVersion)
+}
+
 // KubernetesControlPlane builds a SUC Plan for Kubernetes upgrades on control plane nodes.
 func KubernetesControlPlane(releaseName, releaseVersion, k8sVersion string, drain bool) *upgradecattlev1.Plan {
 	p := basePlan(kubernetesControlPlaneName(k8sVersion), drain, kubernetesJobDeadline)

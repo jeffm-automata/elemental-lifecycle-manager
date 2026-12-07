@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -44,6 +45,12 @@ import (
 const (
 	// DefaultMinFreeDiskBytes is the free space that every node must have for an upgrade unless configured otherwise.
 	// An upgrade unpacks the operating system image into a new snapshot and pulls the images of the release.
+	//
+	// What the number rests on (one lab run, 2026-12-07, 40 GiB disks, btrfs): two upgrades in a row, the first of
+	// operating system, Kubernetes and charts and the second of the operating system alone, took the free space of
+	// the fullest control plane node from 27.0 to 17.9 GiB, 9.1 GiB for both; the second ran on a worker that had
+	// 7.5 GiB free. Nothing has been run with less. 5 GiB is therefore a floor below which an upgrade has never
+	// been seen to work, not a measured need: set preflight.minFreeDiskGiB higher where the margin matters.
 	DefaultMinFreeDiskBytes int64 = 5 << 30
 
 	// DefaultTimeout bounds every single request that a check makes.
@@ -77,6 +84,72 @@ type Checker struct {
 	Timeout time.Duration
 	// Now returns the current time. Nil means time.Now.
 	Now func() time.Time
+
+	// readings holds the last free space read on each node. See settle.
+	readings sync.Map
+}
+
+const (
+	// SettleAfter is the least time between two readings of the free space of a node that are compared.
+	SettleAfter = 20 * time.Second
+	// settleWithin is how old a reading may be to be compared with a new one.
+	settleWithin = 5 * time.Minute
+	// SettleTolerance is how far two readings may be apart and still agree.
+	SettleTolerance int64 = 512 << 20
+	// settleAttempts is the number of readings in a row that may disagree before the check fails for good.
+	settleAttempts = 8
+)
+
+type diskReading struct {
+	available int64
+	at        time.Time
+	// moving counts the readings in a row that did not agree with the one before.
+	moving int
+}
+
+// settle compares the free space just read on a node with the reading before it.
+//
+// The number is not steady right after the disk changed: in the lab a btrfs filesystem showed 4.7 GB free right
+// after a 14 GB file was written and gave about 10 GB back within two minutes, with the file still there. The
+// kubelet's value and the node's own (df) agreed at every moment; it was the value that moved. A verdict on one
+// reading taken in such a moment says nothing, so there is no verdict until two readings at least SettleAfter
+// apart agree within SettleTolerance. The lower of the two is then what counts.
+//
+// It returns the free space to judge and true; or false, with the reading before (-1 when there is none) and
+// the number of readings in a row that have disagreed.
+func (c *Checker) settle(node string, available int64, now time.Time) (judged int64, settled bool, previous int64, moving int) {
+	current := diskReading{available: available, at: now}
+
+	stored, ok := c.readings.Load(node)
+	if !ok {
+		c.readings.Store(node, current)
+		return 0, false, -1, 0
+	}
+
+	last := stored.(diskReading)
+	age := now.Sub(last.at)
+	switch {
+	case age > settleWithin:
+		// Too old to say anything about now.
+		c.readings.Store(node, current)
+		return 0, false, -1, 0
+	case age < SettleAfter:
+		// Too close to the reading before: keep that one and look again later.
+		return 0, false, -1, last.moving
+	}
+
+	diff := available - last.available
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > SettleTolerance {
+		current.moving = last.moving + 1
+		c.readings.Store(node, current)
+		return 0, false, last.available, current.moving
+	}
+
+	c.readings.Store(node, current)
+	return min(available, last.available), true, last.available, 0
 }
 
 // Run makes all checks for the upgrade that the given Release asks for and returns their outcome.
@@ -95,12 +168,15 @@ func (c *Checker) Run(ctx context.Context, rel *lifecyclev1alpha1.Release) *life
 		c.checkDiskSpace(ctx),
 	}
 
+	has := func(state lifecyclev1alpha1.PreflightCheckState) bool {
+		return slices.ContainsFunc(checks, func(check lifecyclev1alpha1.PreflightCheck) bool { return check.State == state })
+	}
+
 	checkedAt := metav1.NewTime(now().UTC().Truncate(time.Second))
 	return &lifecyclev1alpha1.PreflightStatus{
-		Version: rel.Spec.Version,
-		Passed: !slices.ContainsFunc(checks, func(check lifecyclev1alpha1.PreflightCheck) bool {
-			return check.State == lifecyclev1alpha1.PreflightFailed
-		}),
+		Version:   rel.Spec.Version,
+		Passed:    !has(lifecyclev1alpha1.PreflightFailed) && !has(lifecyclev1alpha1.PreflightPending),
+		Pending:   !has(lifecyclev1alpha1.PreflightFailed) && has(lifecyclev1alpha1.PreflightPending),
 		CheckedAt: &checkedAt,
 		Checks:    checks,
 	}
@@ -112,19 +188,23 @@ func Summary(status *lifecyclev1alpha1.PreflightStatus) string {
 		return ""
 	}
 
-	var failed, unknown []string
+	var failed, unknown, pending []string
 	for _, check := range status.Checks {
 		switch check.State {
 		case lifecyclev1alpha1.PreflightFailed:
 			failed = append(failed, fmt.Sprintf("%s: %s", check.Name, check.Message))
 		case lifecyclev1alpha1.PreflightUnknown:
 			unknown = append(unknown, check.Name)
+		case lifecyclev1alpha1.PreflightPending:
+			pending = append(pending, fmt.Sprintf("%s: %s", check.Name, check.Message))
 		}
 	}
 
 	switch {
 	case len(failed) > 0:
 		return "The upgrade does not start: " + strings.Join(failed, "; ")
+	case len(pending) > 0:
+		return "The upgrade has not started yet, a check has no verdict: " + strings.Join(pending, "; ")
 	case len(unknown) > 0:
 		return "No check failed. Could not be checked: " + strings.Join(unknown, ", ")
 	}
@@ -229,8 +309,12 @@ func (c *Checker) checkDiskSpace(ctx context.Context) lifecyclev1alpha1.Prefligh
 		required = DefaultMinFreeDiskBytes
 	}
 
-	var failed, unknown []string
+	var failed, unknown, pending []string
 	lowest, lowestNode := int64(-1), ""
+	now := time.Now
+	if c.Now != nil {
+		now = c.Now
+	}
 
 	for i := range nodes.Items {
 		node := &nodes.Items[i]
@@ -258,6 +342,24 @@ func (c *Checker) checkDiskSpace(ctx context.Context) lifecyclev1alpha1.Prefligh
 			available, what = *stats.ImageAvailableBytes, "the filesystem of its container images"
 		}
 
+		judged, settled, previous, moving := c.settle(node.Name, available, now())
+		switch {
+		case settled:
+			available = judged
+		case moving >= settleAttempts:
+			failed = append(failed, fmt.Sprintf("the free space of node %s does not settle: %s, then %s, after %d readings; an upgrade needs %s that stay free",
+				node.Name, gib(previous), gib(available), moving+1, gib(required)))
+			continue
+		case previous >= 0:
+			pending = append(pending, fmt.Sprintf("the free space of node %s is changing (%s, then %s on %s): it is read again until two readings agree",
+				node.Name, gib(previous), gib(available), what))
+			continue
+		default:
+			pending = append(pending, fmt.Sprintf("node %s has %s free on %s: a second reading at least %s later has to agree",
+				node.Name, gib(available), what, SettleAfter))
+			continue
+		}
+
 		if lowest < 0 || available < lowest {
 			lowest, lowestNode = available, node.Name
 		}
@@ -271,6 +373,8 @@ func (c *Checker) checkDiskSpace(ctx context.Context) lifecyclev1alpha1.Prefligh
 	switch {
 	case len(failed) > 0:
 		return check(name, lifecyclev1alpha1.PreflightFailed, "%s", strings.Join(failed, "; "))
+	case len(pending) > 0:
+		return check(name, lifecyclev1alpha1.PreflightPending, "%s", strings.Join(pending, "; "))
 	case len(unknown) > 0:
 		return check(name, lifecyclev1alpha1.PreflightUnknown,
 			"No node reports disk pressure. The free space could not be read on: %s", strings.Join(unknown, "; "))
@@ -279,7 +383,7 @@ func (c *Checker) checkDiskSpace(ctx context.Context) lifecyclev1alpha1.Prefligh
 	}
 
 	return check(name, lifecyclev1alpha1.PreflightPassed,
-		"No node of %d reports disk pressure and every node has at least %s free (lowest: %s on node %s)",
+		"No node of %d reports disk pressure and every node has at least %s free in two readings that agree (lowest: %s on node %s)",
 		len(nodes.Items), gib(required), gib(lowest), lowestNode)
 }
 

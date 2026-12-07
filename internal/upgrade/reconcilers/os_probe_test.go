@@ -249,3 +249,82 @@ func TestNothingIsAskedOnceTheUpgradePlansExist(t *testing.T) {
 		t.Fatalf("no probe plan beside existing upgrade plans: seen %d, plans %v", len(s.seen), s.plans(t))
 	}
 }
+
+// After an upgrade the plans do not stay. A machine that joins later is asked what it runs: one that is on the
+// release is not visited (RUN-B, finding 5: every new machine was cordoned and drained by the standing plan), one
+// that is behind gets plans that select nobody else.
+func TestAfterAnUpgradeNewMachinesAreAskedNotVisited(t *testing.T) {
+	ctx := context.Background()
+	old := "registry.example.com/os:16.1-70.1"
+	s := newProbeSetup(probeNode("cp1", true), probeNode("worker1", false),
+		probePod("cp1", onImage(old)), probePod("worker1", onImage(old)))
+
+	// The upgrade: both nodes are behind, the plans are made and SUC completes them.
+	complete := true
+	recorder := &testutil.MockPlanReconciler{ReconcileFn: func(_ context.Context, desired *upgradecattlev1.Plan) (*reconcilers.PlanResult, error) {
+		s.seen = append(s.seen, desired)
+		if err := s.client.Create(ctx, desired.DeepCopy()); client.IgnoreAlreadyExists(err) != nil {
+			return nil, err
+		}
+		state := lifecyclev1alpha1.UpgradeInProgress
+		if complete {
+			state = lifecyclev1alpha1.PlanComplete
+		}
+		return &reconcilers.PlanResult{Status: &upgrade.PhaseStatus{State: state, Message: "Plan " + desired.Name + " is currently applying on: [worker2]"}}, nil
+	}}
+	rec := reconcilers.NewOSReconciler(s.client, recorder)
+	rec.ProbeImage, rec.Now = probeLCMImage, s.reconciler.Now
+
+	status, err := rec.Reconcile(ctx, s.config)
+	if err != nil || status.State != lifecyclev1alpha1.UpgradeSucceeded {
+		t.Fatalf("the upgrade of both nodes: %+v %v", status, err)
+	}
+	if left := s.plans(t); len(left) != 0 {
+		t.Fatalf("no plan stays after the phase has succeeded, got %v", left)
+	}
+
+	// Later looks at the same cluster create nothing: the nodes are known to be on the release now.
+	s.seen = nil
+	if status, err = rec.Reconcile(ctx, s.config); err != nil || status.State != lifecyclev1alpha1.UpgradeSucceeded || len(s.seen) != 0 || len(s.plans(t)) != 0 {
+		t.Fatalf("a later look: %+v %v, handed to SUC %d, plans %v", status, err, len(s.seen), s.plans(t))
+	}
+
+	// A machine joins from the node image of the release. It is asked, by a plan that does not cordon ...
+	if err = s.client.Create(ctx, probeNode("worker2", false)); err != nil {
+		t.Fatal(err)
+	}
+	status, _ = rec.Reconcile(ctx, s.config)
+	if status.State != lifecyclev1alpha1.UpgradeInProgress || !strings.Contains(status.Message, "2 of 3 have answered") || len(s.seen) != 0 {
+		t.Fatalf("the new machine is asked first: %+v, handed to SUC %d", status, len(s.seen))
+	}
+	if probe := s.plans(t)[plan.NodeProbeName("v1.0.0")]; probe == nil || probe.Spec.Cordon || probe.Spec.Drain != nil || len(s.plans(t)) != 1 {
+		t.Fatalf("only the probe plan, which neither cordons nor drains: %v", s.plans(t))
+	}
+
+	// ... it is on the release: nothing else happens to it.
+	if err = s.client.Create(ctx, probePod("worker2", onImage(probeOSImage))); err != nil {
+		t.Fatal(err)
+	}
+	status, err = rec.Reconcile(ctx, s.config)
+	if err != nil || status.State != lifecyclev1alpha1.UpgradeSucceeded || len(s.seen) != 0 || len(s.plans(t)) != 0 {
+		t.Fatalf("a machine on the release gets no upgrade job: %+v %v, handed to SUC %d, plans %v", status, err, len(s.seen), s.plans(t))
+	}
+
+	// Another machine joins from an older image: it gets the plans, and nobody else does.
+	if err = s.client.Create(ctx, probeNode("worker3", false)); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.client.Create(ctx, probePod("worker3", onImage(old))); err != nil {
+		t.Fatal(err)
+	}
+	complete = false
+	status, err = rec.Reconcile(ctx, s.config)
+	if err != nil || status.State != lifecyclev1alpha1.UpgradeInProgress || len(s.seen) == 0 {
+		t.Fatalf("a machine that is behind is upgraded: %+v %v", status, err)
+	}
+	for _, p := range s.seen {
+		if got := strings.Join(excluded(p), ","); got != "cp1,worker1,worker2" {
+			t.Errorf("%s must leave out every node that is on the release, got %q", p.Name, got)
+		}
+	}
+}

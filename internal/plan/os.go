@@ -145,6 +145,11 @@ func ExcludeNodes(p *upgradecattlev1.Plan, hostnames []string) {
 	})
 }
 
+// OSPrePullName returns the name of the plan that pulls the OS image of the given version in advance.
+func OSPrePullName(osVersion string) string {
+	return osPrePullName(osVersion)
+}
+
 // IsOSPrePull reports whether the given SUC Plan name is the name of the plan that only pulls the OS image in advance.
 func IsOSPrePull(planName string) bool {
 	return strings.HasPrefix(planName, osPrePullBaseName+"-")

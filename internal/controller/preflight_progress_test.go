@@ -19,6 +19,7 @@ package controller
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -395,5 +396,143 @@ func TestProgressNamesTheNodesWhoseUpgradeJobFailed(t *testing.T) {
 		{Type: string(upgradecattlev1.PlanComplete), Status: corev1.ConditionFalse, Reason: "SyncJob"}}}}
 	if !planJobFailed(failed) || planJobFailed(running) || planJobFailed(&upgradecattlev1.Plan{}) {
 		t.Error("only the reason JobFailed is a failed job")
+	}
+}
+
+// A machine joins a cluster whose Release is applied and has to be brought to it (RUN-B, finding 3: the Release went
+// back to "in progress" at 99% for 2 to 17 minutes, four times). The upgrade stays applied at 100; the machine is
+// reported as catching up.
+func TestAMachineThatJoinsAfterTheUpgradeDoesNotTakeItBack(t *testing.T) {
+	ctx := context.Background()
+	const releaseName = "platform"
+
+	rel := &lifecyclev1alpha1.Release{
+		ObjectMeta: metav1.ObjectMeta{Name: releaseName},
+		Spec:       lifecyclev1alpha1.ReleaseSpec{Version: "1.2.0", Registry: "registry.example.com/release", DisableDrain: true},
+		Status: lifecyclev1alpha1.ReleaseStatus{Version: "1.2.0",
+			Progress: &lifecyclev1alpha1.ReleaseProgress{Percent: 100, NodesUpgraded: 2, NodesTotal: 2, Phase: progressPhaseDone, Summary: "2 of 2 nodes upgraded (100%), phase Done"}},
+	}
+	phases := []upgrade.Phase{upgrade.PhaseOS, upgrade.PhaseKubernetes, upgrade.PhaseHelmCharts}
+	for _, conditionType := range []string{upgrade.PhaseLCM.ConditionType(), lifecyclev1alpha1.ConditionManifestResolved,
+		upgrade.PhaseOS.ConditionType(), upgrade.PhaseKubernetes.ConditionType(), upgrade.PhaseHelmCharts.ConditionType(), lifecyclev1alpha1.ConditionApplied} {
+		setCondition(rel, conditionType, metav1.ConditionTrue, lifecyclev1alpha1.UpgradeSucceeded, "done")
+	}
+	_ = phases
+
+	cp, old := progressNode("cp1", true, true, progressK8s), progressNode("worker1", false, true, progressK8s)
+	joined := progressNode("worker2", false, false, progressOldK8s)
+	fakeClient := testutil.NewFakeClient(testutil.NewTestScheme(), rel, &cp, &old, &joined)
+
+	done := &upgrade.PhaseStatus{State: lifecyclev1alpha1.UpgradeSucceeded}
+	osStatus := &upgrade.PhaseStatus{State: lifecyclev1alpha1.UpgradeInProgress, Message: "Plan elemental-os-worker-16-1 is currently applying on: [worker2]"}
+	var lcm, osPhase, kubernetes, charts []upgrade.Config
+	reconciler := &ReleaseReconciler{
+		Client:             fakeClient,
+		Scheme:             fakeClient.Scheme(),
+		RetrieveManifest:   componentsTestManifest,
+		HelmClient:         testutil.NewMockHelmClient(),
+		RawManifests:       map[string][]byte{"registry.example.com/release:1.2.0": []byte(emptyCoreManifest)},
+		AutoUpgradeHandler: recordingPhaseHandler{phase: upgrade.PhaseLCM, status: done, configs: &lcm},
+		Pipeline: upgrade.NewPipeline(
+			recordingPhaseHandler{phase: upgrade.PhaseOS, status: osStatus, configs: &osPhase},
+			recordingPhaseHandler{phase: upgrade.PhaseKubernetes, status: done, configs: &kubernetes},
+			recordingPhaseHandler{phase: upgrade.PhaseHelmCharts, status: done, configs: &charts},
+		),
+	}
+
+	reconcileOnce := func() (reconcile.Result, *lifecyclev1alpha1.Release) {
+		t.Helper()
+
+		result, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: releaseName}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := &lifecyclev1alpha1.Release{}
+		if err = fakeClient.Get(ctx, client.ObjectKey{Name: releaseName}, got); err != nil {
+			t.Fatal(err)
+		}
+		return result, got
+	}
+
+	result, got := reconcileOnce()
+
+	if len(osPhase) != 1 {
+		t.Fatalf("the node phases are still reconciled for an applied Release: OS ran %d times", len(osPhase))
+	}
+	if !apimeta.IsStatusConditionTrue(got.Status.Conditions, lifecyclev1alpha1.ConditionApplied) ||
+		!apimeta.IsStatusConditionTrue(got.Status.Conditions, upgrade.PhaseOS.ConditionType()) {
+		t.Errorf("the upgrade stays applied and its phases stay done: %+v", got.Status.Conditions)
+	}
+	if got.Status.Progress == nil || got.Status.Progress.Percent != 100 || got.Status.Progress.Phase != progressPhaseDone || got.Status.Progress.NodesTotal != 2 {
+		t.Errorf("the progress of the upgrade that has ended is not touched: %+v", got.Status.Progress)
+	}
+	if got.Status.Version != "1.2.0" {
+		t.Errorf("version %s", got.Status.Version)
+	}
+	catchUp := got.Status.CatchUp
+	if catchUp == nil || catchUp.Failed || catchUp.Since == nil || len(catchUp.Nodes) != 1 || catchUp.Nodes[0] != "worker2" ||
+		catchUp.Message != "OS: Plan elemental-os-worker-16-1 is currently applying on: [worker2]" {
+		t.Fatalf("the machine is reported as catching up: %+v", catchUp)
+	}
+	if result.RequeueAfter != requeueInterval {
+		t.Errorf("looked at again after %v, want %v", result.RequeueAfter, requeueInterval)
+	}
+	since := catchUp.Since
+
+	// The machine fails: still not a failed upgrade.
+	osStatus.State, osStatus.Message = lifecyclev1alpha1.UpgradeFailed, "Plan elemental-os-worker-16-1 failed: boom. Giving up after 3 retries"
+	_, got = reconcileOnce()
+	if !apimeta.IsStatusConditionTrue(got.Status.Conditions, lifecyclev1alpha1.ConditionApplied) || got.Status.CatchUp == nil || !got.Status.CatchUp.Failed ||
+		!got.Status.CatchUp.Since.Equal(since) {
+		t.Errorf("a machine that can not be brought to the release is a failed catch-up, not a failed upgrade: %+v, %+v", got.Status.CatchUp, got.Status.Conditions)
+	}
+
+	// It is on the release: nothing is left of it in the status.
+	osStatus.State, osStatus.Message = lifecyclev1alpha1.UpgradeSucceeded, "All nodes upgraded successfully"
+	_, got = reconcileOnce()
+	if got.Status.CatchUp != nil || got.Status.Progress.Percent != 100 || !apimeta.IsStatusConditionTrue(got.Status.Conditions, lifecyclev1alpha1.ConditionApplied) {
+		t.Errorf("after the catch-up: %+v, %+v", got.Status.CatchUp, got.Status.Progress)
+	}
+}
+
+// A check that has no verdict yet (the free space is read twice) holds the upgrade without calling it failed.
+func TestPreflightWithoutAVerdictWaitsAndIsNotAFailure(t *testing.T) {
+	ctx := context.Background()
+	rel := &lifecyclev1alpha1.Release{ObjectMeta: metav1.ObjectMeta{Name: "platform"},
+		Spec: lifecyclev1alpha1.ReleaseSpec{Version: "1.2.0", Registry: "registry.example.com/release"}, Status: lifecyclev1alpha1.ReleaseStatus{Version: "1.1.0"}}
+	phases := []upgrade.Phase{upgrade.PhaseOS}
+	setCondition(rel, lifecyclev1alpha1.ConditionPreflightPassed, metav1.ConditionFalse, lifecyclev1alpha1.UpgradePending, "waiting")
+	initializePendingConditions(rel, phases)
+	fakeClient := testutil.NewFakeClient(testutil.NewTestScheme(), rel)
+
+	pending := &lifecyclev1alpha1.PreflightStatus{Pending: true, Checks: []lifecyclev1alpha1.PreflightCheck{
+		{Name: lifecyclev1alpha1.PreflightCheckNodeDiskSpace, State: lifecyclev1alpha1.PreflightPending, Message: "node cp1 has 7.5 GiB free on its filesystem: a second reading at least 20s later has to agree"}}}
+	var lcm, osPhase []upgrade.Config
+	reconciler := &ReleaseReconciler{Client: fakeClient, Scheme: fakeClient.Scheme(), Preflight: &fakePreflight{outcomes: []*lifecyclev1alpha1.PreflightStatus{pending}},
+		AutoUpgradeHandler: recordingPhaseHandler{phase: upgrade.PhaseLCM, status: &upgrade.PhaseStatus{State: lifecyclev1alpha1.UpgradeSucceeded}, configs: &lcm},
+		Pipeline:           upgrade.NewPipeline(recordingPhaseHandler{phase: upgrade.PhaseOS, status: &upgrade.PhaseStatus{State: lifecyclev1alpha1.UpgradeSucceeded}, configs: &osPhase})}
+
+	result, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "platform"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := &lifecyclev1alpha1.Release{}
+	if err = fakeClient.Get(ctx, client.ObjectKey{Name: "platform"}, got); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(lcm)+len(osPhase) != 0 {
+		t.Fatal("nothing starts before the checks have a verdict")
+	}
+	if result.RequeueAfter != 25*time.Second {
+		t.Errorf("the second reading is due after 25 seconds, got %v", result.RequeueAfter)
+	}
+	cond := apimeta.FindStatusCondition(got.Status.Conditions, lifecyclev1alpha1.ConditionPreflightPassed)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != lifecyclev1alpha1.UpgradePending ||
+		!strings.HasPrefix(cond.Message, "The upgrade has not started yet, a check has no verdict: NodeDiskSpace:") {
+		t.Errorf("PreflightPassed = %+v", cond)
+	}
+	if applied := apimeta.FindStatusCondition(got.Status.Conditions, lifecyclev1alpha1.ConditionApplied); applied == nil || applied.Reason == lifecyclev1alpha1.UpgradeFailed {
+		t.Errorf("waiting for a verdict is not a failed upgrade: %+v", applied)
 	}
 }

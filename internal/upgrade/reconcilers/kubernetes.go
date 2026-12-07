@@ -74,6 +74,11 @@ type KubernetesReconciler struct {
 	client.Client
 	sucReconciler             PlanReconciler
 	packagedComponentsHandler KubernetesPackagedComponentsHandler
+
+	// RemovePlansWhenDone removes the plans of the phase once every node runs the version. Without standing plans
+	// a machine that joins later on that version is not cordoned and drained to find that out; one that joins on
+	// an older version gets plans again at the next reconcile, which leave out the nodes that are done.
+	RemovePlansWhenDone bool
 }
 
 func NewKubernetesReconciler(
@@ -189,6 +194,15 @@ func (r *KubernetesReconciler) Reconcile(ctx context.Context, config *upgrade.Co
 		return nil, fmt.Errorf("ensuring Kubernetes packaged components availability: %w", err)
 	} else if status.State != lifecyclev1alpha1.K8sPackagedComponentsAvailable {
 		return status, nil
+	}
+
+	if r.RemovePlansWhenDone {
+		for _, controlPlane := range []bool{true, false} {
+			p := &upgradecattlev1.Plan{ObjectMeta: metav1.ObjectMeta{Namespace: plan.Namespace, Name: plan.KubernetesPlanName(k8sConfig.Version, controlPlane)}}
+			if err := r.Delete(ctx, p); client.IgnoreNotFound(err) != nil {
+				return nil, fmt.Errorf("deleting plan %q: %w", p.Name, err)
+			}
+		}
 	}
 
 	return &upgrade.PhaseStatus{

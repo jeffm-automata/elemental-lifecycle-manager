@@ -190,11 +190,14 @@ func (r *OSReconciler) probeNodes(ctx context.Context, config *upgrade.Config, n
 			if status.State.Terminated == nil || pod.Spec.NodeName == "" {
 				continue
 			}
+			// Only a node that has not answered is listened to: a pod of an earlier run of the plan may still be
+			// there, and what it said about a node has been overtaken by the upgrade of that node.
+			if _, known := answers[pod.Spec.NodeName]; known {
+				continue
+			}
 			if answer, ok := nodeprobe.Parse(status.State.Terminated.Message); ok {
-				if previous, known := answers[pod.Spec.NodeName]; !known || previous != answer {
-					answers[pod.Spec.NodeName] = answer
-					changed = true
-				}
+				answers[pod.Spec.NodeName] = answer
+				changed = true
 			}
 		}
 	}
@@ -362,10 +365,64 @@ func (r *OSReconciler) Reconcile(ctx context.Context, config *upgrade.Config) (*
 		return pending, nil
 	}
 
+	if r.ProbeImage != "" {
+		// With the probe the plans do not have to stay for the machines that join later: such a machine is asked
+		// what it runs, and only one that is behind gets plans again. A plan that stays cordons and drains every
+		// new machine, also one that is on the release, to find out the same.
+		if err := r.finish(ctx, config, nodes); err != nil {
+			return nil, err
+		}
+	}
+
 	return &upgrade.PhaseStatus{
 		State:   lifecyclev1alpha1.UpgradeSucceeded,
 		Message: "All nodes upgraded successfully",
 	}, nil
+}
+
+// ProbeKey is where the answers of the nodes for a release version are kept beside the cached manifests.
+func ProbeKey(releaseVersion string) string {
+	return probeKey(releaseVersion)
+}
+
+// finish records that the nodes run the operating system image of the release, which the completed plans
+// have seen to, and removes the plans of the phase.
+func (r *OSReconciler) finish(ctx context.Context, config *upgrade.Config, nodes []corev1.Node) error {
+	cache := &release.ManifestCache{Client: r.Client}
+	namespace, key := config.ReleaseNamespacedName.Namespace, probeKey(config.ReleaseVersion)
+
+	answers := map[string]nodeprobe.Result{}
+	if stored, found, err := cache.GetValue(ctx, namespace, key); err != nil {
+		return fmt.Errorf("reading the answers of the nodes: %w", err)
+	} else if found {
+		_ = json.Unmarshal([]byte(stored), &answers)
+	}
+
+	changed := false
+	for _, node := range nodes {
+		if answer, ok := answers[node.Name]; !ok || answer.Error != "" || !nodeprobe.SameImage(answer.OSImage, config.OS.Image) {
+			answers[node.Name] = nodeprobe.Result{OSImage: config.OS.Image, Source: "upgraded"}
+			changed = true
+		}
+	}
+	if changed {
+		data, _ := json.Marshal(answers)
+		if err := cache.SetValue(ctx, namespace, key, string(data)); err != nil {
+			return fmt.Errorf("keeping the answers of the nodes: %w", err)
+		}
+	}
+
+	for _, name := range []string{
+		plan.OSPlanName(config.OS.Version, true), plan.OSPlanName(config.OS.Version, false),
+		plan.OSPrePullName(config.OS.Version), plan.NodeProbeName(config.ReleaseVersion),
+	} {
+		p := &upgradecattlev1.Plan{ObjectMeta: metav1.ObjectMeta{Namespace: plan.Namespace, Name: name}}
+		if err := r.Delete(ctx, p); client.IgnoreNotFound(err) != nil {
+			return fmt.Errorf("deleting plan %q: %w", name, err)
+		}
+	}
+
+	return nil
 }
 
 // holdWorkerPlan returns the status to report instead of creating the given worker plan, or nil when the plan

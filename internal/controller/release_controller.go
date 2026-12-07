@@ -19,6 +19,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -40,15 +41,19 @@ import (
 	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	helmv1 "github.com/k3s-io/helm-controller/pkg/apis/helm.cattle.io/v1"
 	upgradeapi "github.com/rancher/system-upgrade-controller/pkg/apis/upgrade.cattle.io"
 	upgradecattlev1 "github.com/rancher/system-upgrade-controller/pkg/apis/upgrade.cattle.io/v1"
 	lifecyclev1alpha1 "github.com/suse/elemental-lifecycle-manager/api/v1alpha1"
 	"github.com/suse/elemental-lifecycle-manager/internal/helm"
+	"github.com/suse/elemental-lifecycle-manager/internal/nodeprobe"
 	"github.com/suse/elemental-lifecycle-manager/internal/plan"
 	"github.com/suse/elemental-lifecycle-manager/internal/preflight"
 	releasecache "github.com/suse/elemental-lifecycle-manager/internal/release"
@@ -207,10 +212,27 @@ func (r *ReleaseReconciler) reconcileNormal(ctx context.Context, release *lifecy
 		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 
+	// A release that is applied stays applied. The phases are still reconciled, because a machine may have joined
+	// the cluster since, from a node image of an older release: bringing it to the release is the state of that
+	// machine (status.catchUp), not a new upgrade. The conditions and the progress of the upgrade that has ended
+	// are kept as they are, so that nobody reads "in progress, 99%" for a cluster that was upgraded hours ago.
+	wasApplied := releaseApplied(release)
+	var appliedConditions []metav1.Condition
+	var appliedProgress *lifecyclev1alpha1.ReleaseProgress
+	if wasApplied {
+		appliedConditions = slices.Clone(release.Status.Conditions)
+		appliedProgress = release.Status.Progress.DeepCopy()
+	}
+
 	// config is known once the release manifest has been resolved; the progress is computed with what is known.
 	var config *upgrade.Config
 	defer func() {
 		updateAppliedCondition(release, r.Pipeline.Phases())
+		if wasApplied {
+			r.keepApplied(ctx, release, appliedConditions, appliedProgress, config)
+			return
+		}
+		release.Status.CatchUp = nil
 		r.updateProgress(ctx, release, config)
 	}()
 
@@ -218,6 +240,10 @@ func (r *ReleaseReconciler) reconcileNormal(ctx context.Context, release *lifecy
 
 	if r.Preflight != nil && !configOnly {
 		if blocked := r.runPreflight(ctx, release); blocked {
+			if release.Status.Preflight != nil && release.Status.Preflight.Pending {
+				// A second reading is due soon.
+				return ctrl.Result{RequeueAfter: preflight.SettleAfter + 5*time.Second}, nil
+			}
 			return ctrl.Result{RequeueAfter: preflightRetryInterval}, nil
 		}
 	}
@@ -305,6 +331,110 @@ func (r *ReleaseReconciler) reconcileNormal(ctx context.Context, release *lifecy
 	return ctrl.Result{RequeueAfter: requeueInterval}, nil
 }
 
+// releaseApplied reports whether the version that the Release asks for is applied, for its current generation.
+func releaseApplied(release *lifecyclev1alpha1.Release) bool {
+	return release.Status.Version != "" && release.Status.Version == release.Spec.Version &&
+		release.Status.ObservedGeneration == release.Generation &&
+		apimeta.IsStatusConditionTrue(release.Status.Conditions, lifecyclev1alpha1.ConditionApplied)
+}
+
+// keepApplied is called at the end of a reconcile of a Release that was applied when the reconcile began. What the
+// phases have just reported about nodes that are not on the release goes to status.catchUp; the conditions and
+// the progress are put back as they were.
+func (r *ReleaseReconciler) keepApplied(ctx context.Context, release *lifecyclev1alpha1.Release, conditions []metav1.Condition,
+	progress *lifecyclev1alpha1.ReleaseProgress, config *upgrade.Config) {
+	conditionTypes := []string{upgrade.PhaseLCM.ConditionType(), lifecyclev1alpha1.ConditionManifestResolved}
+	for _, phase := range r.Pipeline.Phases() {
+		conditionTypes = append(conditionTypes, phase.ConditionType())
+	}
+
+	var messages []string
+	failed := false
+	for _, conditionType := range conditionTypes {
+		cond := apimeta.FindStatusCondition(release.Status.Conditions, conditionType)
+		if cond == nil || cond.Status == metav1.ConditionTrue {
+			continue
+		}
+		failed = failed || cond.Reason == lifecyclev1alpha1.UpgradeFailed
+		messages = append(messages, fmt.Sprintf("%s: %s", strings.TrimSuffix(conditionType, "Upgraded"), cond.Message))
+	}
+
+	release.Status.Conditions = conditions
+	release.Status.Progress = progress
+	if progress == nil {
+		// Applied by a Lifecycle Manager that did not report progress.
+		r.updateProgress(ctx, release, config)
+	}
+
+	if len(messages) == 0 {
+		release.Status.CatchUp = nil
+		return
+	}
+
+	catchUp := &lifecyclev1alpha1.CatchUpStatus{Message: strings.Join(messages, "; "), Failed: failed, Nodes: r.nodesBehind(ctx, release, config)}
+	if previous := release.Status.CatchUp; previous != nil && previous.Since != nil {
+		catchUp.Since = previous.Since
+	} else {
+		now := metav1.NewTime(time.Now().UTC().Truncate(time.Second))
+		catchUp.Since = &now
+	}
+	release.Status.CatchUp = catchUp
+}
+
+// nodesBehind names the nodes that do not run the release: their kubelet reports another Kubernetes version, or
+// they have said that they run another operating system image, or they have not said what they run. The last two
+// are only known when the nodes are asked (the node probe); without it the operating system is not looked at.
+func (r *ReleaseReconciler) nodesBehind(ctx context.Context, release *lifecyclev1alpha1.Release, config *upgrade.Config) []string {
+	if config == nil {
+		return nil
+	}
+
+	nodes := &corev1.NodeList{}
+	if err := r.List(ctx, nodes); err != nil {
+		return nil
+	}
+
+	var answers map[string]nodeprobe.Result
+	cache := &releasecache.ManifestCache{Client: r.Client}
+	if stored, found, err := cache.GetValue(ctx, release.Namespace, reconcilers.ProbeKey(config.ReleaseVersion)); err == nil && found {
+		_ = json.Unmarshal([]byte(stored), &answers)
+	}
+
+	var behind []string
+	for _, node := range nodes.Items {
+		kubernetesBehind := config.Kubernetes != nil && config.Kubernetes.Version != "" &&
+			!reconcilers.KubeletVersionMatches(node.Status.NodeInfo.KubeletVersion, config.Kubernetes.Version)
+
+		osBehind := false
+		if answers != nil && config.OS != nil {
+			answer, asked := answers[node.Name]
+			osBehind = !asked || answer.Error != "" || !nodeprobe.SameImage(answer.OSImage, config.OS.Image)
+		}
+
+		if kubernetesBehind || osBehind {
+			behind = append(behind, node.Name)
+		}
+	}
+	slices.Sort(behind)
+
+	return behind
+}
+
+// mapNodeToRelease makes the Release be looked at when a node joins or leaves the cluster: a machine that joins
+// after the release was applied may have to be brought to it.
+func (r *ReleaseReconciler) mapNodeToRelease(ctx context.Context, _ client.Object) []ctrl.Request {
+	releaseList := &lifecyclev1alpha1.ReleaseList{}
+	if err := r.List(ctx, releaseList); err != nil {
+		return nil
+	}
+
+	requests := make([]ctrl.Request, 0, len(releaseList.Items))
+	for i := range releaseList.Items {
+		requests = append(requests, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(&releaseList.Items[i])})
+	}
+	return requests
+}
+
 // runPreflight makes the checks that run before an upgrade changes anything, unless they have passed for this
 // generation of the Release, and reports whether the upgrade is blocked by them.
 //
@@ -326,6 +456,13 @@ func (r *ReleaseReconciler) runPreflight(ctx context.Context, release *lifecycle
 
 	status := r.Preflight.Run(ctx, release)
 	release.Status.Preflight = status
+
+	if status != nil && status.Pending {
+		// No verdict yet: nothing failed, and nothing may start. The upgrade is not reported as failed.
+		setCondition(release, lifecyclev1alpha1.ConditionPreflightPassed, metav1.ConditionFalse,
+			lifecyclev1alpha1.UpgradePending, preflight.Summary(status))
+		return true
+	}
 
 	if status == nil || status.Passed {
 		setCondition(release, lifecyclev1alpha1.ConditionPreflightPassed, metav1.ConditionTrue,
@@ -990,6 +1127,13 @@ func (r *ReleaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&lifecyclev1alpha1.Release{}).
 		// Ensure we reconcile on any event change relating to SUC Plans created by the controller
 		Watches(&upgradecattlev1.Plan{}, handler.EnqueueRequestsFromMapFunc(r.mapPlanToRelease)).
+		// A node that joins or leaves; not its updates, which are its heartbeats.
+		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(r.mapNodeToRelease), builder.WithPredicates(predicate.Funcs{
+			CreateFunc:  func(event.CreateEvent) bool { return true },
+			DeleteFunc:  func(event.DeleteEvent) bool { return true },
+			UpdateFunc:  func(event.UpdateEvent) bool { return false },
+			GenericFunc: func(event.GenericEvent) bool { return false },
+		})).
 		// Ensure we reconcile on any event change relating to HelmCharts created/updated by the controller
 		Watches(&helmv1.HelmChart{}, handler.EnqueueRequestsFromMapFunc(r.mapHelmChartToRelease)).
 		Named("release").

@@ -76,8 +76,18 @@ func checker(objects ...client.Object) *Checker {
 		ReadFacts:      goodFacts,
 		ImageReachable: func(context.Context, string) error { return nil },
 		NodeFilesystem: free(20),
-		Now:            func() time.Time { return time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC) },
+		Now:            func() time.Time { return testNow },
 	}
+}
+
+// testNow is the time of the checker of a test.
+var testNow = time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+
+// run makes the checks twice, half a minute apart: the free space of a node is judged on two readings that agree.
+func run(c *Checker, rel *lifecyclev1alpha1.Release) *lifecyclev1alpha1.PreflightStatus {
+	c.Run(context.Background(), rel)
+	testNow = testNow.Add(30 * time.Second)
+	return c.Run(context.Background(), rel)
 }
 
 func find(t *testing.T, status *lifecyclev1alpha1.PreflightStatus, name string) lifecyclev1alpha1.PreflightCheck {
@@ -108,14 +118,14 @@ func expect(t *testing.T, c lifecyclev1alpha1.PreflightCheck, state lifecyclev1a
 func TestAllChecksPass(t *testing.T) {
 	c := checker(node("cp1", "v1.37.1+rke2r1", false), node("worker1", "v1.37.1+rke2r1", false))
 
-	status := c.Run(context.Background(), testRelease("1.37.2-32.1", ""))
+	status := run(c, testRelease("1.37.2-32.1", ""))
 
 	if !status.Passed || status.Version != "1.37.2-32.1" || status.CheckedAt == nil || len(status.Checks) != 3 {
 		t.Fatalf("unexpected outcome %+v", status)
 	}
 	expect(t, find(t, status, lifecyclev1alpha1.PreflightCheckUpgradePath), lifecyclev1alpha1.PreflightPassed, "is a valid upgrade from what the nodes run")
 	expect(t, find(t, status, lifecyclev1alpha1.PreflightCheckRegistryReachable), lifecyclev1alpha1.PreflightPassed, testRegistry+":1.37.2-32.1", testOSImage)
-	expect(t, find(t, status, lifecyclev1alpha1.PreflightCheckNodeDiskSpace), lifecyclev1alpha1.PreflightPassed, "No node of 2 reports disk pressure", "at least 5.0 GiB free")
+	expect(t, find(t, status, lifecyclev1alpha1.PreflightCheckNodeDiskSpace), lifecyclev1alpha1.PreflightPassed, "No node of 2 reports disk pressure", "at least 5.0 GiB free in two readings that agree")
 	if Summary(status) != "All checks passed" {
 		t.Errorf("summary: %s", Summary(status))
 	}
@@ -127,7 +137,7 @@ func TestRegistryDown(t *testing.T) {
 		return nil, errors.New("fetching remote image: dial tcp 192.168.123.232:5000: connect: no route to host")
 	}
 
-	status := c.Run(context.Background(), testRelease("1.37.2-32.1", "1.37.2-30.1"))
+	status := run(c, testRelease("1.37.2-32.1", "1.37.2-30.1"))
 
 	if status.Passed {
 		t.Fatal("an unreadable release manifest must block the upgrade")
@@ -145,7 +155,7 @@ func TestOSImageNotReadableFromThePodDoesNotBlock(t *testing.T) {
 	c := checker(node("cp1", "v1.37.1+rke2r1", false))
 	c.ImageReachable = func(context.Context, string) error { return errors.New("connection refused") }
 
-	status := c.Run(context.Background(), testRelease("1.37.2-32.1", ""))
+	status := run(c, testRelease("1.37.2-32.1", ""))
 
 	if !status.Passed {
 		t.Fatal("the nodes may reach the image through a mirror: this must not block")
@@ -165,7 +175,7 @@ func TestFullDisk(t *testing.T) {
 		return &FilesystemStats{NodeAvailableBytes: 20 << 30, NodeCapacityBytes: 40 << 30}, nil
 	}
 
-	status := c.Run(context.Background(), testRelease("1.37.2-32.1", ""))
+	status := run(c, testRelease("1.37.2-32.1", ""))
 
 	if status.Passed {
 		t.Fatal("a node without free space must block the upgrade")
@@ -185,7 +195,7 @@ func TestDiskPressureAndImageFilesystem(t *testing.T) {
 	}
 	c.MinFreeDiskBytes = 2 << 30
 
-	disk := find(t, c.Run(context.Background(), testRelease("1.37.2-32.1", "")), lifecyclev1alpha1.PreflightCheckNodeDiskSpace)
+	disk := find(t, run(c, testRelease("1.37.2-32.1", "")), lifecyclev1alpha1.PreflightCheckNodeDiskSpace)
 
 	expect(t, disk, lifecyclev1alpha1.PreflightFailed, "node cp1 reports disk pressure",
 		"node worker1 has 1.0 GiB free on the filesystem of its container images, an upgrade needs 2.0 GiB")
@@ -197,7 +207,7 @@ func TestFreeSpaceNotReadableDoesNotBlock(t *testing.T) {
 		return nil, errors.New(`nodes "cp1" is forbidden: cannot get resource "nodes/proxy"`)
 	}
 
-	status := c.Run(context.Background(), testRelease("1.37.2-32.1", ""))
+	status := run(c, testRelease("1.37.2-32.1", ""))
 
 	if !status.Passed {
 		t.Fatal("a check that could not be made does not block")
@@ -231,7 +241,7 @@ func TestInvalidUpgradePath(t *testing.T) {
 				return &facts, nil
 			}
 
-			status := c.Run(context.Background(), testRelease("1.37.2-32.1", ""))
+			status := run(c, testRelease("1.37.2-32.1", ""))
 
 			if status.Passed {
 				t.Fatal("an invalid upgrade path must block the upgrade")
@@ -260,5 +270,101 @@ func TestParseKubeletSummary(t *testing.T) {
 	}
 	if _, err = ParseKubeletSummary([]byte(`not json`)); err == nil {
 		t.Error("expected an error")
+	}
+}
+
+// What the lab saw (RUN-B, finding 2): right after a 14 GB file was written the node showed 4.7 GB free, 40 to 60
+// seconds later 7.5 and 9.1 GiB, two minutes later 15 GB, with the file still there. A verdict on any one of these
+// readings is worth nothing.
+func TestFreeSpaceIsJudgedOnlyOnReadingsThatAgree(t *testing.T) {
+	gb := func(v float64) int64 { return int64(v * float64(1<<30)) }
+	free := gb(4.4)
+	c := checker(node("cp1", "v1.37.1+rke2r1", false))
+	c.NodeFilesystem = func(context.Context, string) (*FilesystemStats, error) {
+		return &FilesystemStats{NodeAvailableBytes: free, NodeCapacityBytes: 40 << 30}, nil
+	}
+	rel := testRelease("1.37.2-32.1", "")
+	step := func(seconds int, now float64) *lifecyclev1alpha1.PreflightStatus {
+		testNow = testNow.Add(time.Duration(seconds) * time.Second)
+		free = gb(now)
+		return c.Run(context.Background(), rel)
+	}
+
+	// First reading: no verdict, the upgrade waits, nothing is reported as failed.
+	status := step(0, 4.4)
+	if status.Passed || !status.Pending {
+		t.Fatalf("one reading is no verdict: %+v", status)
+	}
+	expect(t, find(t, status, lifecyclev1alpha1.PreflightCheckNodeDiskSpace), lifecyclev1alpha1.PreflightPending, "node cp1 has 4.4 GiB free", "a second reading")
+	if s := Summary(status); !strings.HasPrefix(s, "The upgrade has not started yet, a check has no verdict: NodeDiskSpace:") {
+		t.Errorf("summary: %s", s)
+	}
+
+	// A look too soon after is not a second reading.
+	if status = step(5, 9.1); !status.Pending {
+		t.Fatalf("5 seconds later is not a second reading: %+v", status)
+	}
+
+	// The number is moving, as in the lab: still no verdict, and it says so.
+	status = step(40, 7.5)
+	expect(t, find(t, status, lifecyclev1alpha1.PreflightCheckNodeDiskSpace), lifecyclev1alpha1.PreflightPending, "is changing (4.4 GiB, then 7.5 GiB")
+	status = step(30, 9.1)
+	expect(t, find(t, status, lifecyclev1alpha1.PreflightCheckNodeDiskSpace), lifecyclev1alpha1.PreflightPending, "is changing (7.5 GiB, then 9.1 GiB")
+	if status.Passed {
+		t.Fatal("the lab case: 7.5 and 9.1 GiB while the number moves must not pass")
+	}
+
+	// It has settled above the need: passes on the lower of the two readings that agree.
+	step(60, 15.0)
+	status = step(30, 15.1)
+	if !status.Passed || status.Pending {
+		t.Fatalf("two readings that agree above the need: %+v", status.Checks)
+	}
+	expect(t, find(t, status, lifecyclev1alpha1.PreflightCheckNodeDiskSpace), lifecyclev1alpha1.PreflightPassed, "lowest: 15.0 GiB on node cp1")
+
+	// And settled below the need: fails, on two readings.
+	step(30, 4.5)
+	status = step(30, 4.4)
+	if status.Passed || status.Pending {
+		t.Fatalf("two readings that agree below the need: %+v", status.Checks)
+	}
+	expect(t, find(t, status, lifecyclev1alpha1.PreflightCheckNodeDiskSpace), lifecyclev1alpha1.PreflightFailed, "node cp1 has 4.4 GiB free on its filesystem, an upgrade needs 5.0 GiB")
+}
+
+func TestFreeSpaceThatNeverSettlesFailsInTheEnd(t *testing.T) {
+	free := int64(20 << 30)
+	c := checker(node("cp1", "v1.37.1+rke2r1", false))
+	c.NodeFilesystem = func(context.Context, string) (*FilesystemStats, error) {
+		free -= 1 << 30
+		return &FilesystemStats{NodeAvailableBytes: free}, nil
+	}
+
+	var status *lifecyclev1alpha1.PreflightStatus
+	for i := 0; i < 10; i++ {
+		testNow = testNow.Add(30 * time.Second)
+		status = c.Run(context.Background(), testRelease("1.37.2-32.1", ""))
+		if !status.Pending {
+			break
+		}
+	}
+	if status.Passed || status.Pending {
+		t.Fatalf("a disk that loses a gigabyte every half minute must end as failed: %+v", status.Checks)
+	}
+	expect(t, find(t, status, lifecyclev1alpha1.PreflightCheckNodeDiskSpace), lifecyclev1alpha1.PreflightFailed, "does not settle")
+}
+
+// A reading from long ago says nothing about now: the next one starts again.
+func TestAnOldReadingIsNotCompared(t *testing.T) {
+	c := checker(node("cp1", "v1.37.1+rke2r1", false))
+	rel := testRelease("1.37.2-32.1", "")
+
+	c.Run(context.Background(), rel)
+	testNow = testNow.Add(time.Hour)
+	if status := c.Run(context.Background(), rel); !status.Pending {
+		t.Fatalf("an hour later the first reading is too old: %+v", status.Checks)
+	}
+	testNow = testNow.Add(30 * time.Second)
+	if status := c.Run(context.Background(), rel); !status.Passed {
+		t.Fatalf("then two fresh readings agree: %+v", status.Checks)
 	}
 }

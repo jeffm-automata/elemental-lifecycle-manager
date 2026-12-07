@@ -152,6 +152,30 @@ spec:
           status:
             description: status defines the observed state of Release
             properties:
+              catchUp:
+                description: CatchUp is set while nodes that joined after the release
+                  was applied are brought to it. Empty otherwise.
+                properties:
+                  failed:
+                    description: Failed is set when a node could not be brought to
+                      the release.
+                    type: boolean
+                  message:
+                    description: Message says what is being done about them, in the
+                      words of the phase that does it.
+                    type: string
+                  nodes:
+                    description: Nodes names the nodes that do not run the release
+                      yet, or that have not said what they run.
+                    items:
+                      type: string
+                    type: array
+                  since:
+                    description: Since is the time at which the first of these nodes
+                      was noticed.
+                    format: date-time
+                    type: string
+                type: object
               conditions:
                 description: Conditions represent the current state of the release
                   upgrade.
@@ -238,12 +262,14 @@ spec:
                             or NodeDiskSpace.'
                           type: string
                         state:
-                          description: State is Passed, Failed (blocks the upgrade)
-                            or Unknown (the check could not be made; does not block).
+                          description: |-
+                            State is Passed, Failed (blocks the upgrade), Unknown (the check could not be made; does not block) or
+                            Pending (no verdict yet; the upgrade waits and the check is made again shortly).
                           enum:
                           - Passed
                           - Failed
                           - Unknown
+                          - Pending
                           type: string
                       required:
                       - name
@@ -251,8 +277,12 @@ spec:
                       type: object
                     type: array
                   passed:
-                    description: Passed is false when at least one check failed. The
-                      upgrade does not start while it is false.
+                    description: Passed is false when at least one check failed or
+                      is pending. The upgrade does not start while it is false.
+                    type: boolean
+                  pending:
+                    description: Pending is true when no check failed and at least
+                      one has no verdict yet.
                     type: boolean
                   version:
                     description: Version is the release version that the checks were

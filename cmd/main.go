@@ -257,6 +257,10 @@ func main() {
 	osReconciler.ProbeImage = os.Getenv("LCM_IMAGE")
 	// The role of the Lifecycle Manager lets it list pods, not watch them: no cache.
 	osReconciler.PodReader = mgr.GetAPIReader()
+	kubernetesReconciler := reconcilers.NewKubernetesReconciler(k8sClient, sucPlanReconciler, packagedComponentsHandler)
+	// Standing plans are only needed while nobody asks a new machine what it runs.
+	kubernetesReconciler.RemovePlansWhenDone = osReconciler.ProbeImage != ""
+
 	if err := (&controller.ReleaseReconciler{
 		Client:             mgr.GetClient(),
 		Scheme:             mgr.GetScheme(),
@@ -270,11 +274,7 @@ func main() {
 		Pipeline: upgrade.NewPipeline(
 			priorityHelmReconciler,
 			osReconciler,
-			reconcilers.NewKubernetesReconciler(
-				k8sClient,
-				sucPlanReconciler,
-				packagedComponentsHandler,
-			),
+			kubernetesReconciler,
 			standardHelmReconciler,
 		),
 		RawManifests: make(map[string][]byte),

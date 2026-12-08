@@ -368,3 +368,61 @@ func TestAnOldReadingIsNotCompared(t *testing.T) {
 		t.Fatalf("then two fresh readings agree: %+v", status.Checks)
 	}
 }
+
+// What the lab saw (RUN-D, the first cluster with this check and more than one node): the checks ran every 2
+// seconds, each node was read at a slightly different moment of a run, a node agreed in the one run that fell 20
+// seconds after its reading and was "too close" again in the next, and no run saw all five agreed. The check was
+// Pending for 14 minutes, until the run was stopped.
+func TestAVerdictHoldsBetweenComparisons(t *testing.T) {
+	gb := func(v float64) int64 { return int64(v * float64(1<<30)) }
+	free := gb(28)
+	c := checker(node("cp1", "v1.37.1+rke2r1", false), node("cp2", "v1.37.1+rke2r1", false), node("cp3", "v1.37.1+rke2r1", false),
+		node("worker1", "v1.37.1+rke2r1", false), node("worker2", "v1.37.1+rke2r1", false))
+	c.NodeFilesystem = func(context.Context, string) (*FilesystemStats, error) {
+		return &FilesystemStats{NodeAvailableBytes: free, NodeCapacityBytes: 40 << 30}, nil
+	}
+	// Every look at the clock is a little later than the one before, by an amount that changes: the nodes of
+	// one run are read up to a second apart, and not the same distance apart in every run.
+	calls := 0
+	c.Now = func() time.Time {
+		calls++
+		testNow = testNow.Add(time.Duration(50+(calls*37)%400) * time.Millisecond)
+		return testNow
+	}
+	rel := testRelease("1.37.2-32.1", "")
+	every2s := func() *lifecyclev1alpha1.PreflightStatus {
+		testNow = testNow.Add(2 * time.Second)
+		return c.Run(context.Background(), rel)
+	}
+
+	start, passedAt := testNow, time.Duration(-1)
+	for i := 0; i < 60; i++ {
+		status := every2s()
+		if status.Passed && passedAt < 0 {
+			passedAt = testNow.Sub(start)
+		}
+		if passedAt >= 0 && !status.Passed {
+			t.Fatalf("passed after %s and not any more after %s with nothing changed: %+v", passedAt, testNow.Sub(start), status.Checks)
+		}
+	}
+	if passedAt < 0 || passedAt > time.Minute {
+		t.Fatalf("five steady nodes read every 2 seconds must pass within a minute, passed after %s", passedAt)
+	}
+
+	// A disk that is filled between two runs takes the verdict away at once: never a pass on the old pair.
+	free = gb(3)
+	status := every2s()
+	if status.Passed || !status.Pending {
+		t.Fatalf("2 seconds after the free space fell from 28 to 3 GiB there is no verdict: %+v", status.Checks)
+	}
+	expect(t, find(t, status, lifecyclev1alpha1.PreflightCheckNodeDiskSpace), lifecyclev1alpha1.PreflightPending, "is changing (28.0 GiB, then 3.0 GiB")
+	for i := 0; i < 20; i++ {
+		if status = every2s(); status.Passed {
+			t.Fatalf("a full disk passed: %+v", status.Checks)
+		}
+	}
+	if status.Pending {
+		t.Fatalf("40 seconds of 3 GiB is a verdict: %+v", status.Checks)
+	}
+	expect(t, find(t, status, lifecyclev1alpha1.PreflightCheckNodeDiskSpace), lifecyclev1alpha1.PreflightFailed, "3.0 GiB free", "an upgrade needs 5.0 GiB")
+}

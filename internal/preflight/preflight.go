@@ -105,6 +105,9 @@ type diskReading struct {
 	at        time.Time
 	// moving counts the readings in a row that did not agree with the one before.
 	moving int
+	// agreed says that this reading agreed with the one before it; judged is then the lower of the two.
+	agreed bool
+	judged int64
 }
 
 // settle compares the free space just read on a node with the reading before it.
@@ -133,6 +136,22 @@ func (c *Checker) settle(node string, available int64, now time.Time) (judged in
 		// Too old to say anything about now.
 		c.readings.Store(node, current)
 		return 0, false, -1, 0
+	case age < SettleAfter && last.agreed:
+		// Too close to be a new pair, but the pair before agreed. That verdict holds for as long as the number
+		// stays where it was: the checks run far more often than every SettleAfter (each run writes the status,
+		// which starts the next), and without this a node was "agreed" in one run out of ten and no run ever
+		// saw every node agreed (RUN-D, 3 + 2 nodes: Pending for 14 minutes, until stopped). A number that has
+		// left the pair is a change: the verdict is gone and the comparing starts again from this reading.
+		diff := available - last.available
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff > SettleTolerance {
+			current.moving = 1
+			c.readings.Store(node, current)
+			return 0, false, last.available, current.moving
+		}
+		return min(available, last.judged), true, last.available, 0
 	case age < SettleAfter:
 		// Too close to the reading before: keep that one and look again later.
 		return 0, false, -1, last.moving
@@ -148,8 +167,9 @@ func (c *Checker) settle(node string, available int64, now time.Time) (judged in
 		return 0, false, last.available, current.moving
 	}
 
+	current.agreed, current.judged = true, min(available, last.available)
 	c.readings.Store(node, current)
-	return min(available, last.available), true, last.available, 0
+	return current.judged, true, last.available, 0
 }
 
 // Run makes all checks for the upgrade that the given Release asks for and returns their outcome.

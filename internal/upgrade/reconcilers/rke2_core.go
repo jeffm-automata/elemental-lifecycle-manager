@@ -221,12 +221,10 @@ func (h *RKE2PackagedComponentsHandler) createSnapshot(ctx context.Context, snap
 		return nil, fmt.Errorf("creating snapshot %s: %w", snapshotTpl.Name, err)
 	}
 
-	created := &corev1.ConfigMap{}
-	if err := h.Get(ctx, client.ObjectKeyFromObject(snapshotTpl), created); err != nil {
-		return nil, fmt.Errorf("retrieving snapshot %s: %w", snapshotTpl.Name, err)
-	}
-
-	return created, nil
+	// Create fills the object with what the API server stored. It is not read back: the read goes through the cache,
+	// which may not hold the new object yet, and the upgrade was then reported as failed for the two seconds until
+	// the next reconcile ("ConfigMap not found", first lab run of 0.3.1-e3p.13).
+	return snapshotTpl, nil
 }
 
 // populateSnapshot locates the currently running RKE2 packaged components, marshals them and stores them in the

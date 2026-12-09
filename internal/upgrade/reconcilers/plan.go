@@ -309,8 +309,31 @@ func isJobFailed(job *batchv1.Job) bool {
 	return false
 }
 
+// rebootOutcomeAfter is the time after which a pod that follows an interrupted one tells what the interruption was:
+// on a node that was rebooted into the new system the upgrade step ends within seconds ("already at correct
+// version"); a step that is still running after this time is doing the upgrade again.
+const rebootOutcomeAfter = 90 * time.Second
+
+// upgradeContainer is the container of a job of a plan that installs the release on the node and reboots it.
+const upgradeContainer = "upgrade"
+
 // failedAttempts returns one entry for every container of a pod of the plan that ended with an error, and one for
 // every pod that failed without any container saying why (its node went away).
+//
+// Not every such pod is an attempt that failed. The upgrade step ends by rebooting its node, and the kubelet that
+// comes back reports the container it lost exactly as it reports one lost to a power cut: exit code 255, reason
+// "Unknown" (or 143, "Error", when the shutdown reached the container first). First lab run with this report: six
+// entries after an upgrade with one power cut, one of them the cut and five the nodes' own reboots; a healthy
+// upgrade of five nodes listed five. The exit code does not tell the two apart; what follows on the node does:
+//
+//   - the next pod of the job on that node succeeds: the node came back on the new system, the interruption was
+//     the reboot of the upgrade. Not an attempt that failed, never listed;
+//   - the node is interrupted again, or the upgrade step of the next pod runs longer than rebootOutcomeAfter: the
+//     node came back on the system it ran before and the upgrade is done again. The interruption was a failure;
+//   - nothing has followed yet: not known, and not listed until it is.
+//
+// A step that ends by itself with an error (exit code 1: the script says why), and every other container (drain,
+// cordon, prepare), is listed at once, as before.
 func (p *SUCPlanReconciler) failedAttempts(ctx context.Context, plan *upgradecattlev1.Plan) ([]lifecyclev1alpha1.FailedAttempt, error) {
 	reader := p.PodReader
 	if reader == nil {
@@ -322,47 +345,129 @@ func (p *SUCPlanReconciler) failedAttempts(ctx context.Context, plan *upgradecat
 		return nil, fmt.Errorf("listing pods: %w", err)
 	}
 
-	var out []lifecyclev1alpha1.FailedAttempt
+	byNode := map[string][]*corev1.Pod{}
 	for i := range pods.Items {
 		pod := &pods.Items[i]
-		found := false
+		byNode[pod.Spec.NodeName] = append(byNode[pod.Spec.NodeName], pod)
+	}
 
-		for _, status := range slices.Concat(pod.Status.InitContainerStatuses, pod.Status.ContainerStatuses) {
-			ended := status.State.Terminated
-			if ended == nil {
-				// A container that was started again in the same pod: how it ended before.
-				ended = status.LastTerminationState.Terminated
+	now := p.Now()
+	var out []lifecyclev1alpha1.FailedAttempt
+	for _, node := range slices.Sorted(maps.Keys(byNode)) {
+		nodePods := byNode[node]
+		slices.SortStableFunc(nodePods, func(a, b *corev1.Pod) int {
+			if c := a.CreationTimestamp.Compare(b.CreationTimestamp.Time); c != 0 {
+				return c
 			}
-			if ended == nil || ended.ExitCode == 0 {
-				continue
-			}
+			return strings.Compare(a.Name, b.Name)
+		})
 
-			found = true
-			attempt := lifecyclev1alpha1.FailedAttempt{
-				Node: pod.Spec.NodeName, Plan: plan.Name, Pod: pod.Name, Container: status.Name,
-				ExitCode: &ended.ExitCode, Reason: ended.Reason, Message: shorten(ended.Message),
+		for i, pod := range nodePods {
+			attempts, interrupted := podAttempts(pod, plan.Name)
+			if interrupted {
+				switch interruptionOutcome(nodePods[i+1:], now) {
+				case interruptionWasReboot, interruptionNotKnown:
+					// Only the entries of the upgrade step are held back: another container of the same pod that
+					// ended with an error is an attempt that failed whatever happened to the step after it.
+					attempts = slices.DeleteFunc(attempts, func(a lifecyclev1alpha1.FailedAttempt) bool {
+						return a.Container == upgradeContainer || a.Container == ""
+					})
+				}
 			}
-			if !ended.FinishedAt.IsZero() {
-				attempt.At = &ended.FinishedAt
-			}
-			out = append(out, attempt)
-		}
-
-		if !found && pod.Status.Phase == corev1.PodFailed {
-			out = append(out, lifecyclev1alpha1.FailedAttempt{
-				Node: pod.Spec.NodeName, Plan: plan.Name, Pod: pod.Name, Reason: pod.Status.Reason, Message: shorten(pod.Status.Message),
-			})
+			out = append(out, attempts...)
 		}
 	}
 
-	now := metav1.NewTime(p.Now().UTC().Truncate(time.Second))
+	seen := metav1.NewTime(now.UTC().Truncate(time.Second))
 	for i := range out {
 		if out[i].At == nil {
-			out[i].At = &now
+			out[i].At = &seen
 		}
 	}
 
 	return out, nil
+}
+
+// podAttempts returns the containers of the pod that ended with an error, or the pod itself when it failed without
+// a container saying why. interrupted says that the upgrade step did not end by itself: the kubelet lost the
+// container or it was killed (the node went down under it), or the pod failed as a whole.
+func podAttempts(pod *corev1.Pod, planName string) (attempts []lifecyclev1alpha1.FailedAttempt, interrupted bool) {
+	for _, status := range slices.Concat(pod.Status.InitContainerStatuses, pod.Status.ContainerStatuses) {
+		ended := status.State.Terminated
+		if ended == nil {
+			// A container that was started again in the same pod: how it ended before.
+			ended = status.LastTerminationState.Terminated
+		}
+		if ended == nil || ended.ExitCode == 0 {
+			continue
+		}
+
+		attempt := lifecyclev1alpha1.FailedAttempt{
+			Node: pod.Spec.NodeName, Plan: planName, Pod: pod.Name, Container: status.Name,
+			ExitCode: &ended.ExitCode, Reason: ended.Reason, Message: shorten(ended.Message),
+		}
+		if !ended.FinishedAt.IsZero() {
+			attempt.At = &ended.FinishedAt
+		}
+		attempts = append(attempts, attempt)
+
+		// The step itself ends with 1 and says why. Everything else is the step not having ended by itself: 255
+		// with reason Unknown (the kubelet no longer finds the container), 137 and 143 (killed).
+		if status.Name == upgradeContainer && ended.ExitCode != 1 {
+			interrupted = true
+		}
+	}
+
+	if len(attempts) == 0 && pod.Status.Phase == corev1.PodFailed {
+		return []lifecyclev1alpha1.FailedAttempt{{
+			Node: pod.Spec.NodeName, Plan: planName, Pod: pod.Name, Reason: pod.Status.Reason, Message: shorten(pod.Status.Message),
+		}}, true
+	}
+
+	return attempts, interrupted
+}
+
+const (
+	interruptionNotKnown = iota
+	interruptionWasReboot
+	interruptionWasFailure
+)
+
+// interruptionOutcome says what an interruption of the upgrade step on a node was, from the pods of the same plan
+// that came after it on that node (oldest first).
+func interruptionOutcome(later []*corev1.Pod, now time.Time) int {
+	for _, next := range later {
+		if next.Status.Phase == corev1.PodSucceeded {
+			return interruptionWasReboot
+		}
+
+		started := false
+		for _, status := range next.Status.ContainerStatuses {
+			if status.Name != upgradeContainer {
+				continue
+			}
+			switch {
+			case status.State.Terminated != nil && status.State.Terminated.ExitCode == 0:
+				return interruptionWasReboot
+			case status.State.Terminated != nil || status.LastTerminationState.Terminated != nil:
+				return interruptionWasFailure
+			case status.State.Running != nil:
+				if now.Sub(status.State.Running.StartedAt.Time) > rebootOutcomeAfter {
+					return interruptionWasFailure
+				}
+				started = true
+			}
+		}
+
+		if next.Status.Phase != corev1.PodFailed || started {
+			// This pod has not got far enough to tell.
+			return interruptionNotKnown
+		}
+		// A pod that failed before its upgrade step began (a drain that failed on a node that had just come back)
+		// says nothing about the system the node runs: the pod after it does.
+	}
+
+	return interruptionNotKnown
 }
 
 func shorten(message string) string {

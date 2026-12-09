@@ -164,8 +164,13 @@ func (r *ReleaseValidator) ValidateUpdate(ctx context.Context, oldRelease, newRe
 		return nil, fmt.Errorf("release registry is required")
 	}
 
-	if err = validateNoUpgradeInProgress(oldRelease); err != nil {
-		return nil, err
+	// An upgrade that is still held by the checks before its start has changed nothing: it can be given up by
+	// setting the applied release again, or replaced by another target. See waitsBeforeStart.
+	waiting := waitsBeforeStart(oldRelease)
+	if !waiting {
+		if err = validateNoUpgradeInProgress(oldRelease); err != nil {
+			return nil, err
+		}
 	}
 
 	if err = r.validateRollout(ctx, newRelease); err != nil {
@@ -183,6 +188,12 @@ func (r *ReleaseValidator) ValidateUpdate(ctx context.Context, oldRelease, newRe
 			// The version is the one that is applied. The configuration of the release components may change
 			// without a new version: the controller then reconciles the charts only and visits no node.
 			// Everything else says how nodes are upgraded and has no effect without an upgrade.
+			if waiting && oldRelease.Spec.Version != oldRelease.Status.Version {
+				// Giving up an upgrade that has not started: the applied release is set again. The controller
+				// then reconciles the charts of that release only and visits no node. The other fields are
+				// the user's to set; the registry must be the one the applied release came from.
+				break
+			}
 			if !onlyComponentConfigDiffers(&oldRelease.Spec, &newRelease.Spec) {
 				return nil, fmt.Errorf("any edits over %q other than to the component configuration must come with an increment of the version", newRelease.Name)
 			}
@@ -250,8 +261,38 @@ func onlyComponentConfigDiffers(oldSpec, newSpec *lifecyclev1alpha1.ReleaseSpec)
 }
 
 // ValidateDelete ensures that once a Release resource is created it cannot be accidentally deleted.
-func (r *ReleaseValidator) ValidateDelete(_ context.Context, _ *lifecyclev1alpha1.Release) (admission.Warnings, error) {
+//
+// One Release can be deleted: the first one of a cluster (no release has been applied through it), while its
+// upgrade is still held by the checks before the start. There is no applied release to set again then, and
+// nothing has been changed on the cluster, so deleting it is how its user gives the upgrade up.
+func (r *ReleaseValidator) ValidateDelete(_ context.Context, release *lifecyclev1alpha1.Release) (admission.Warnings, error) {
+	if release.Status.Version == "" && waitsBeforeStart(release) {
+		return nil, nil
+	}
+
+	if release.Status.Version != "" && waitsBeforeStart(release) {
+		return nil, fmt.Errorf("deleting release objects is not allowed; to give up the upgrade to %s, which has not started, set version %s again",
+			release.Spec.Version, release.Status.Version)
+	}
+
 	return nil, fmt.Errorf("deleting release objects is not allowed")
+}
+
+// waitsBeforeStart reports whether the upgrade that the Release asks for is held by the checks that run before
+// anything is changed: the controller has seen this generation, and the checks have no verdict yet or have failed.
+// The controller makes the checks before the first step of an upgrade and never again after it, so while the
+// condition is False no node, no chart and not the Lifecycle Manager itself has been touched for this generation.
+func waitsBeforeStart(release *lifecyclev1alpha1.Release) bool {
+	if release.Status.ObservedGeneration != release.Generation {
+		return false
+	}
+
+	cond := apimeta.FindStatusCondition(release.Status.Conditions, lifecyclev1alpha1.ConditionPreflightPassed)
+	if cond == nil || cond.Status != metav1.ConditionFalse {
+		return false
+	}
+
+	return cond.Reason == lifecyclev1alpha1.UpgradePending || cond.Reason == lifecyclev1alpha1.UpgradeFailed
 }
 
 // validateNoUpgradeInProgress checks if an upgrade is currently in progress.

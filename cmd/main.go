@@ -210,6 +210,11 @@ func main() {
 	}
 
 	sucPlanReconciler := reconcilers.NewSUCPlanReconciler(k8sClient)
+	// Attempts of upgrade jobs that ended without success are read from the pods of the plans while they exist
+	// and kept in the status of the Release. The role lets the Lifecycle Manager list pods, not watch them.
+	attempts := &reconcilers.AttemptLog{}
+	sucPlanReconciler.PodReader = mgr.GetAPIReader()
+	sucPlanReconciler.Attempts = attempts
 
 	// The reason of a failed chart upgrade is read from the log of the Helm job.
 	jobFailures, err := helm.NewJobFailures()
@@ -271,6 +276,7 @@ func main() {
 		Recorder:           mgr.GetEventRecorder("elemental-lifecycle-manager"),
 		OnePassUpgrade:     onePassUpgrade,
 		Preflight:          preflightRunner,
+		Attempts:           attempts,
 		Pipeline: upgrade.NewPipeline(
 			priorityHelmReconciler,
 			osReconciler,

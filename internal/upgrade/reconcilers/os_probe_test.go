@@ -288,6 +288,11 @@ func TestAfterAnUpgradeNewMachinesAreAskedNotVisited(t *testing.T) {
 	if status, err = rec.Reconcile(ctx, s.config); err != nil || status.State != lifecyclev1alpha1.UpgradeSucceeded || len(s.seen) != 0 || len(s.plans(t)) != 0 {
 		t.Fatalf("a later look: %+v %v, handed to SUC %d, plans %v", status, err, len(s.seen), s.plans(t))
 	}
+	// ... and the phase does not claim that nobody was visited (RUN-D, finding 9).
+	if !strings.Contains(status.Message, "All 2 nodes run the operating system of the release") || !strings.Contains(status.Message, "each was upgraded to it by an upgrade job") ||
+		strings.Contains(status.Message, "already") {
+		t.Errorf("after an upgrade that visited every node: %q", status.Message)
+	}
 
 	// A machine joins from the node image of the release. It is asked, by a plan that does not cordon ...
 	if err = s.client.Create(ctx, probeNode("worker2", false)); err != nil {
@@ -308,6 +313,10 @@ func TestAfterAnUpgradeNewMachinesAreAskedNotVisited(t *testing.T) {
 	status, err = rec.Reconcile(ctx, s.config)
 	if err != nil || status.State != lifecyclev1alpha1.UpgradeSucceeded || len(s.seen) != 0 || len(s.plans(t)) != 0 {
 		t.Fatalf("a machine on the release gets no upgrade job: %+v %v, handed to SUC %d, plans %v", status, err, len(s.seen), s.plans(t))
+	}
+	if !strings.Contains(status.Message, "All 3 nodes run the operating system of the release") ||
+		!strings.Contains(status.Message, "2 were upgraded to it by an upgrade job, 1 ran it already and were not cordoned or visited") {
+		t.Errorf("two upgraded nodes and one that joined on the release: %q", status.Message)
 	}
 
 	// Another machine joins from an older image: it gets the plans, and nobody else does.

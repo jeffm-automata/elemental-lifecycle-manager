@@ -290,11 +290,21 @@ func (r *OSReconciler) Reconcile(ctx context.Context, config *upgrade.Config) (*
 			return nil, fmt.Errorf("deleting plan %q: %w", probe.Name, err)
 		}
 
-		return &upgrade.PhaseStatus{
-			State: lifecyclev1alpha1.UpgradeSucceeded,
-			Message: fmt.Sprintf("All %d nodes already run the operating system of the release (%s): no node was cordoned or visited by an upgrade job",
-				len(exclude), osConfig.Image),
-		}, nil
+		// Nodes that this release upgraded are on its image as well, and that is not "already": the text of a
+		// phase that visited every node read "no node was cordoned or visited" afterwards (RUN-D, finding 9).
+		upgraded := r.upgradedByRelease(ctx, config, current.Items)
+		message := fmt.Sprintf("All %d nodes already run the operating system of the release (%s): no node was cordoned or visited by an upgrade job",
+			len(exclude), osConfig.Image)
+		switch {
+		case upgraded == len(exclude):
+			message = fmt.Sprintf("All %d nodes run the operating system of the release (%s): each was upgraded to it by an upgrade job",
+				len(exclude), osConfig.Image)
+		case upgraded > 0:
+			message = fmt.Sprintf("All %d nodes run the operating system of the release (%s): %d were upgraded to it by an upgrade job, %d ran it already and were not cordoned or visited",
+				len(exclude), osConfig.Image, upgraded, len(exclude)-upgraded)
+		}
+
+		return &upgrade.PhaseStatus{State: lifecyclev1alpha1.UpgradeSucceeded, Message: message}, nil
 	}
 
 	// Let the nodes pull the OS image while they wait for their turn. The upgrade does not depend on the outcome.
@@ -380,6 +390,31 @@ func (r *OSReconciler) Reconcile(ctx context.Context, config *upgrade.Config) (*
 	}, nil
 }
 
+// upgradedByRelease counts the given nodes that an upgrade job of this release brought to its image (finish records
+// them as such). A node that said by itself that it runs the image is not counted.
+func (r *OSReconciler) upgradedByRelease(ctx context.Context, config *upgrade.Config, nodes []corev1.Node) int {
+	cache := &release.ManifestCache{Client: r.Client}
+	stored, found, err := cache.GetValue(ctx, config.ReleaseNamespacedName.Namespace, probeKey(config.ReleaseVersion))
+	if err != nil || !found {
+		return 0
+	}
+
+	answers := map[string]nodeprobe.Result{}
+	_ = json.Unmarshal([]byte(stored), &answers)
+
+	count := 0
+	for _, node := range nodes {
+		if answers[node.Name].Source == sourceUpgraded {
+			count++
+		}
+	}
+
+	return count
+}
+
+// sourceUpgraded marks a node in the kept answers that was brought to the image of the release by an upgrade job.
+const sourceUpgraded = "upgraded"
+
 // ProbeKey is where the answers of the nodes for a release version are kept beside the cached manifests.
 func ProbeKey(releaseVersion string) string {
 	return probeKey(releaseVersion)
@@ -401,7 +436,7 @@ func (r *OSReconciler) finish(ctx context.Context, config *upgrade.Config, nodes
 	changed := false
 	for _, node := range nodes {
 		if answer, ok := answers[node.Name]; !ok || answer.Error != "" || !nodeprobe.SameImage(answer.OSImage, config.OS.Image) {
-			answers[node.Name] = nodeprobe.Result{OSImage: config.OS.Image, Source: "upgraded"}
+			answers[node.Name] = nodeprobe.Result{OSImage: config.OS.Image, Source: sourceUpgraded}
 			changed = true
 		}
 	}

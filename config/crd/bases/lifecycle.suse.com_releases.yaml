@@ -236,6 +236,55 @@ spec:
                   - type
                   type: object
                 type: array
+              failedAttempts:
+                description: |-
+                  FailedAttempts holds the attempts of upgrade jobs on nodes that ended without success, the newest last, at
+                  most MaxFailedAttempts of them. An attempt that failed is not a failed upgrade: the job tries again by itself
+                  (a node that lost power during its upgrade boots the system it ran before, and the next attempt starts
+                  over). The plans, their jobs and the pods with their logs are removed when a phase has succeeded; what an
+                  attempt failed on is kept here. The list belongs to the generation of the Release.
+                items:
+                  description: FailedAttempt is one attempt of an upgrade job on a
+                    node that ended without success.
+                  properties:
+                    at:
+                      description: At is the time at which the container ended, when
+                        the kubelet reports it; otherwise when it was seen.
+                      format: date-time
+                      type: string
+                    container:
+                      description: |-
+                        Container is the container that ended without success ("drain", "cordon", "prepare", "upgrade"). Empty
+                        when the pod failed as a whole, e.g. because its node went away.
+                      type: string
+                    exitCode:
+                      description: ExitCode is the exit code of the container.
+                      format: int32
+                      type: integer
+                    message:
+                      description: Message is the termination message of the container
+                        or the message of the pod, shortened.
+                      type: string
+                    node:
+                      description: Node is the node that the attempt ran on.
+                      type: string
+                    plan:
+                      description: Plan is the plan of the system upgrade controller
+                        that the job belongs to; it names the phase and the role.
+                      type: string
+                    pod:
+                      description: Pod is the pod of the attempt.
+                      type: string
+                    reason:
+                      description: Reason is the reason that the kubelet gives ("Error",
+                        "OOMKilled", "ContainerStatusUnknown", "NodeLost").
+                      type: string
+                  required:
+                  - node
+                  - plan
+                  - pod
+                  type: object
+                type: array
               observedGeneration:
                 description: ObservedGeneration is the latest generation observed
                   by the controller. Meant for internal use only.

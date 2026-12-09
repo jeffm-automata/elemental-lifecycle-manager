@@ -20,9 +20,11 @@ package reconcilers
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	upgradeapi "github.com/rancher/system-upgrade-controller/pkg/apis/upgrade.cattle.io"
@@ -76,7 +78,37 @@ type SUCPlanReconciler struct {
 
 	// Now returns the current time.
 	Now func() time.Time
+
+	// PodReader lists the pods of the jobs. Nil means the client.
+	PodReader client.Reader
+	// Attempts takes the attempts of jobs that ended without success. Nil: they are not looked for.
+	Attempts *AttemptLog
 }
+
+// AttemptLog hands the failed attempts that the plan reconciler sees to whoever writes the status of the Release.
+type AttemptLog struct {
+	mu       sync.Mutex
+	attempts []lifecyclev1alpha1.FailedAttempt
+}
+
+// Record adds attempts to the log.
+func (l *AttemptLog) Record(attempts ...lifecyclev1alpha1.FailedAttempt) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.attempts = append(l.attempts, attempts...)
+}
+
+// Drain returns the attempts recorded since the last call and forgets them.
+func (l *AttemptLog) Drain() []lifecyclev1alpha1.FailedAttempt {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := l.attempts
+	l.attempts = nil
+	return out
+}
+
+// attemptMessageLimit is the length to which the message of a failed attempt is shortened.
+const attemptMessageLimit = 300
 
 func NewSUCPlanReconciler(c client.Client) *SUCPlanReconciler {
 	return &SUCPlanReconciler{Client: c, Now: time.Now}
@@ -91,6 +123,22 @@ func (p *SUCPlanReconciler) Reconcile(ctx context.Context, desired *upgradecattl
 	}
 
 	result := &PlanResult{Status: parsePhaseStatusFromPlan(plan)}
+
+	// Attempts that ended without success while the job goes on: a job of a plan is tried again many times before
+	// the system upgrade controller reports it as failed, so without this nothing says that anything went wrong
+	// (a node that lost power during its upgrade; a drain that failed right after a reboot). The pods are gone
+	// when the plan is removed at the end of its phase, so they are looked at while they are there.
+	if p.Attempts != nil {
+		failed, err := p.failedAttempts(ctx, plan)
+		if err != nil {
+			// What is reported about attempts never holds up the upgrade.
+			log.FromContext(ctx).Info("The pods of the plan could not be read", "plan", plan.Name, "error", err.Error())
+		}
+		p.Attempts.Record(failed...)
+		if result.Status.State == lifecyclev1alpha1.UpgradeInProgress {
+			result.Status.Message += describeAttempts(failed, plan.Status.Applying)
+		}
+	}
 
 	switch result.Status.State {
 	case lifecyclev1alpha1.PlanComplete:
@@ -259,6 +307,109 @@ func isJobFailed(job *batchv1.Job) bool {
 		}
 	}
 	return false
+}
+
+// failedAttempts returns one entry for every container of a pod of the plan that ended with an error, and one for
+// every pod that failed without any container saying why (its node went away).
+func (p *SUCPlanReconciler) failedAttempts(ctx context.Context, plan *upgradecattlev1.Plan) ([]lifecyclev1alpha1.FailedAttempt, error) {
+	reader := p.PodReader
+	if reader == nil {
+		reader = p.Client
+	}
+
+	pods := &corev1.PodList{}
+	if err := reader.List(ctx, pods, client.InNamespace(plan.Namespace), client.MatchingLabels{upgradeapi.LabelPlan: plan.Name}); err != nil {
+		return nil, fmt.Errorf("listing pods: %w", err)
+	}
+
+	var out []lifecyclev1alpha1.FailedAttempt
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		found := false
+
+		for _, status := range slices.Concat(pod.Status.InitContainerStatuses, pod.Status.ContainerStatuses) {
+			ended := status.State.Terminated
+			if ended == nil {
+				// A container that was started again in the same pod: how it ended before.
+				ended = status.LastTerminationState.Terminated
+			}
+			if ended == nil || ended.ExitCode == 0 {
+				continue
+			}
+
+			found = true
+			attempt := lifecyclev1alpha1.FailedAttempt{
+				Node: pod.Spec.NodeName, Plan: plan.Name, Pod: pod.Name, Container: status.Name,
+				ExitCode: &ended.ExitCode, Reason: ended.Reason, Message: shorten(ended.Message),
+			}
+			if !ended.FinishedAt.IsZero() {
+				attempt.At = &ended.FinishedAt
+			}
+			out = append(out, attempt)
+		}
+
+		if !found && pod.Status.Phase == corev1.PodFailed {
+			out = append(out, lifecyclev1alpha1.FailedAttempt{
+				Node: pod.Spec.NodeName, Plan: plan.Name, Pod: pod.Name, Reason: pod.Status.Reason, Message: shorten(pod.Status.Message),
+			})
+		}
+	}
+
+	now := metav1.NewTime(p.Now().UTC().Truncate(time.Second))
+	for i := range out {
+		if out[i].At == nil {
+			out[i].At = &now
+		}
+	}
+
+	return out, nil
+}
+
+func shorten(message string) string {
+	message = strings.TrimSpace(message)
+	if len(message) > attemptMessageLimit {
+		return message[:attemptMessageLimit] + " ..."
+	}
+	return message
+}
+
+// describeAttempts says, for the nodes that the plan is being applied on, that attempts have ended without success
+// and that the job goes on. Empty when there is nothing to say.
+func describeAttempts(attempts []lifecyclev1alpha1.FailedAttempt, applying []string) string {
+	perNode := map[string]int{}
+	last := map[string]lifecyclev1alpha1.FailedAttempt{}
+	pods := map[string]bool{}
+	for _, a := range attempts {
+		if !slices.Contains(applying, a.Node) {
+			continue
+		}
+		if !pods[a.Pod] {
+			pods[a.Pod] = true
+			perNode[a.Node]++
+		}
+		if before, ok := last[a.Node]; !ok || before.At.Before(a.At) {
+			last[a.Node] = a
+		}
+	}
+	if len(last) == 0 {
+		return ""
+	}
+
+	nodes := slices.Sorted(maps.Keys(last))
+	parts := make([]string, 0, len(nodes))
+	for _, node := range nodes {
+		a := last[node]
+		what := "its pod failed"
+		if a.Container != "" {
+			what = fmt.Sprintf("container %s ended with exit code %d", a.Container, *a.ExitCode)
+		}
+		if a.Reason != "" {
+			what += " (" + a.Reason + ")"
+		}
+		parts = append(parts, fmt.Sprintf("%s: %d, the last at %s, %s", node, perNode[node], a.At.UTC().Format(time.RFC3339), what))
+	}
+
+	return ". Attempts that ended without success, after which the job started again by itself: " + strings.Join(parts, "; ")
 }
 
 // describeFailedNodes describes the state in which the failed jobs of the given SUC Plan left their nodes.

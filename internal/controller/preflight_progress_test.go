@@ -19,6 +19,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -35,8 +36,11 @@ import (
 
 	lifecyclev1alpha1 "github.com/suse/elemental-lifecycle-manager/api/v1alpha1"
 	"github.com/suse/elemental-lifecycle-manager/internal/plan"
+	"github.com/suse/elemental-lifecycle-manager/internal/preflight"
 	"github.com/suse/elemental-lifecycle-manager/internal/upgrade"
+	"github.com/suse/elemental-lifecycle-manager/internal/upgrade/reconcilers"
 	"github.com/suse/elemental-lifecycle-manager/internal/upgrade/reconcilers/testutil"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 )
 
 var allPhases = []upgrade.Phase{upgrade.PhasePriorityHelmCharts, upgrade.PhaseOS, upgrade.PhaseKubernetes, upgrade.PhaseHelmCharts}
@@ -359,7 +363,7 @@ func TestPreflightDoesNotHoldUpAnUpgradeThatHasStarted(t *testing.T) {
 	reconciler := &ReleaseReconciler{Preflight: checks, Pipeline: upgrade.NewPipeline(
 		recordingPhaseHandler{phase: upgrade.PhaseOS}, recordingPhaseHandler{phase: upgrade.PhaseKubernetes}, recordingPhaseHandler{phase: upgrade.PhaseHelmCharts})}
 
-	if blocked := reconciler.runPreflight(context.Background(), rel); blocked || checks.runs != 0 {
+	if blocked, _ := reconciler.runPreflight(context.Background(), rel); blocked || checks.runs != 0 {
 		t.Fatalf("an upgrade that an older Lifecycle Manager started must go on unchecked: blocked %v, runs %d", blocked, checks.runs)
 	}
 	cond := apimeta.FindStatusCondition(rel.Status.Conditions, lifecyclev1alpha1.ConditionPreflightPassed)
@@ -463,8 +467,11 @@ func TestAMachineThatJoinsAfterTheUpgradeDoesNotTakeItBack(t *testing.T) {
 		!apimeta.IsStatusConditionTrue(got.Status.Conditions, upgrade.PhaseOS.ConditionType()) {
 		t.Errorf("the upgrade stays applied and its phases stay done: %+v", got.Status.Conditions)
 	}
-	if got.Status.Progress == nil || got.Status.Progress.Percent != 100 || got.Status.Progress.Phase != progressPhaseDone || got.Status.Progress.NodesTotal != 2 {
-		t.Errorf("the progress of the upgrade that has ended is not touched: %+v", got.Status.Progress)
+	// The percentage and the phase of the upgrade that has ended are not touched; the nodes are counted as they are
+	// now (RUN-D, finding 11: a cluster of four nodes read "5 of 5").
+	if got.Status.Progress == nil || got.Status.Progress.Percent != 100 || got.Status.Progress.Phase != progressPhaseDone ||
+		got.Status.Progress.NodesTotal != 3 || got.Status.Progress.NodesUpgraded != 2 || got.Status.Progress.Summary != "2 of 3 nodes upgraded (100%), phase Done" {
+		t.Errorf("the upgrade stays at 100 and Done, with the nodes of now: %+v", got.Status.Progress)
 	}
 	if got.Status.Version != "1.2.0" {
 		t.Errorf("version %s", got.Status.Version)
@@ -490,7 +497,8 @@ func TestAMachineThatJoinsAfterTheUpgradeDoesNotTakeItBack(t *testing.T) {
 	// It is on the release: nothing is left of it in the status.
 	osStatus.State, osStatus.Message = lifecyclev1alpha1.UpgradeSucceeded, "All nodes upgraded successfully"
 	_, got = reconcileOnce()
-	if got.Status.CatchUp != nil || got.Status.Progress.Percent != 100 || !apimeta.IsStatusConditionTrue(got.Status.Conditions, lifecyclev1alpha1.ConditionApplied) {
+	if got.Status.CatchUp != nil || got.Status.Progress.Percent != 100 || got.Status.Progress.Summary != "3 of 3 nodes upgraded (100%), phase Done" ||
+		!apimeta.IsStatusConditionTrue(got.Status.Conditions, lifecyclev1alpha1.ConditionApplied) {
 		t.Errorf("after the catch-up: %+v, %+v", got.Status.CatchUp, got.Status.Progress)
 	}
 }
@@ -524,8 +532,8 @@ func TestPreflightWithoutAVerdictWaitsAndIsNotAFailure(t *testing.T) {
 	if len(lcm)+len(osPhase) != 0 {
 		t.Fatal("nothing starts before the checks have a verdict")
 	}
-	if result.RequeueAfter != 25*time.Second {
-		t.Errorf("the second reading is due after 25 seconds, got %v", result.RequeueAfter)
+	if result.RequeueAfter != preflightSettleInterval || preflightSettleInterval <= preflight.SettleAfter {
+		t.Errorf("the second reading is due after %v (more than the %v two readings must be apart), got %v", preflightSettleInterval, preflight.SettleAfter, result.RequeueAfter)
 	}
 	cond := apimeta.FindStatusCondition(got.Status.Conditions, lifecyclev1alpha1.ConditionPreflightPassed)
 	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != lifecyclev1alpha1.UpgradePending ||
@@ -534,5 +542,135 @@ func TestPreflightWithoutAVerdictWaitsAndIsNotAFailure(t *testing.T) {
 	}
 	if applied := apimeta.FindStatusCondition(got.Status.Conditions, lifecyclev1alpha1.ConditionApplied); applied == nil || applied.Reason == lifecyclev1alpha1.UpgradeFailed {
 		t.Errorf("waiting for a verdict is not a failed upgrade: %+v", applied)
+	}
+}
+
+// clockedPreflight is a fakePreflight that stamps its outcomes with the time of a clock, as the real checks do.
+type clockedPreflight struct {
+	fakePreflight
+	now func() time.Time
+}
+
+func (f *clockedPreflight) Run(ctx context.Context, rel *lifecyclev1alpha1.Release) *lifecyclev1alpha1.PreflightStatus {
+	outcome := f.fakePreflight.Run(ctx, rel)
+	at := metav1.NewTime(f.now().UTC().Truncate(time.Second))
+	outcome.CheckedAt = &at
+	return outcome
+}
+
+// Every run of the checks writes the status, and that write asks for the next reconcile: the checks ran every two
+// seconds, each reading every node's kubelet (RUN-D, finding 3). They are made once per interval now, whatever asks.
+func TestPreflightIsMadeOncePerIntervalWhateverAsksForTheReconcile(t *testing.T) {
+	ctx := context.Background()
+	rel := &lifecyclev1alpha1.Release{ObjectMeta: metav1.ObjectMeta{Name: "platform"},
+		Spec: lifecyclev1alpha1.ReleaseSpec{Version: "1.2.0", Registry: "registry.example.com/release"}, Status: lifecyclev1alpha1.ReleaseStatus{Version: "1.1.0"}}
+	setCondition(rel, lifecyclev1alpha1.ConditionPreflightPassed, metav1.ConditionFalse, lifecyclev1alpha1.UpgradePending, "waiting")
+	initializePendingConditions(rel, []upgrade.Phase{upgrade.PhaseOS})
+	fakeClient := testutil.NewFakeClient(testutil.NewTestScheme(), rel)
+
+	clock := time.Date(2026, 12, 8, 22, 0, 0, 0, time.UTC)
+	now := func() time.Time { return clock }
+	pending := &lifecyclev1alpha1.PreflightStatus{Pending: true, Checks: []lifecyclev1alpha1.PreflightCheck{
+		{Name: lifecyclev1alpha1.PreflightCheckNodeDiskSpace, State: lifecyclev1alpha1.PreflightPending, Message: "a second reading has to agree"}}}
+	failed := &lifecyclev1alpha1.PreflightStatus{Checks: []lifecyclev1alpha1.PreflightCheck{
+		{Name: lifecyclev1alpha1.PreflightCheckNodeDiskSpace, State: lifecyclev1alpha1.PreflightFailed, Message: "node cp1 has 4.4 GiB free"}}}
+	passed := &lifecyclev1alpha1.PreflightStatus{Passed: true}
+	checks := &clockedPreflight{fakePreflight: fakePreflight{outcomes: []*lifecyclev1alpha1.PreflightStatus{pending, failed, passed}}, now: now}
+
+	var lcm, osPhase []upgrade.Config
+	done := &upgrade.PhaseStatus{State: lifecyclev1alpha1.UpgradeSucceeded}
+	reconciler := &ReleaseReconciler{Client: fakeClient, Scheme: fakeClient.Scheme(), Preflight: checks, Now: now,
+		RetrieveManifest:   componentsTestManifest,
+		HelmClient:         testutil.NewMockHelmClient(),
+		RawManifests:       map[string][]byte{"registry.example.com/release:1.2.0": []byte(emptyCoreManifest)},
+		AutoUpgradeHandler: recordingPhaseHandler{phase: upgrade.PhaseLCM, status: done, configs: &lcm},
+		Pipeline:           upgrade.NewPipeline(recordingPhaseHandler{phase: upgrade.PhaseOS, status: done, configs: &osPhase})}
+
+	reconcileAt := func(after time.Duration) (reconcile.Result, string) {
+		t.Helper()
+		clock = clock.Add(after)
+		result, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "platform"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := &lifecyclev1alpha1.Release{}
+		if err = fakeClient.Get(ctx, client.ObjectKey{Name: "platform"}, got); err != nil {
+			t.Fatal(err)
+		}
+		return result, got.ResourceVersion
+	}
+
+	// The first run has no verdict. Reconciles that follow within the interval (the status write, a plan, a node)
+	// run nothing, write nothing, and say when the next run is due.
+	result, written := reconcileAt(0)
+	if checks.runs != 1 || result.RequeueAfter != preflightSettleInterval {
+		t.Fatalf("first run: %d runs, again after %v", checks.runs, result.RequeueAfter)
+	}
+	for _, after := range []time.Duration{2 * time.Second, 2 * time.Second, 10 * time.Second} {
+		result, version := reconcileAt(after)
+		if checks.runs != 1 {
+			t.Fatalf("the checks ran again %v after the last run", clock.Sub(time.Date(2026, 12, 8, 22, 0, 0, 0, time.UTC)))
+		}
+		if version != written {
+			t.Error("a reconcile that runs no check must not write the status: the write would start the next reconcile")
+		}
+		if want := preflightSettleInterval - clock.Sub(time.Date(2026, 12, 8, 22, 0, 0, 0, time.UTC)); result.RequeueAfter != want {
+			t.Errorf("due again after %v, want %v", result.RequeueAfter, want)
+		}
+	}
+	if len(lcm)+len(osPhase) != 0 {
+		t.Fatal("nothing starts while the checks have no verdict")
+	}
+
+	// When the interval is over the checks run: the second reading. It fails; the failed outcome stands for a minute.
+	if result, _ = reconcileAt(8 * time.Second); checks.runs != 2 || result.RequeueAfter != preflightRetryInterval {
+		t.Fatalf("second run after the settle interval: %d runs, again after %v", checks.runs, result.RequeueAfter)
+	}
+	if result, _ = reconcileAt(30 * time.Second); checks.runs != 2 || result.RequeueAfter != 30*time.Second {
+		t.Fatalf("a failed outcome stands for a minute: %d runs, again after %v", checks.runs, result.RequeueAfter)
+	}
+
+	// Then they pass and the upgrade starts.
+	if _, _ = reconcileAt(30 * time.Second); checks.runs != 3 || len(lcm) != 1 {
+		t.Fatalf("third run: %d runs, the Lifecycle Manager phase ran %d times", checks.runs, len(lcm))
+	}
+}
+
+// The failed attempts that the plan reconciler saw are kept in the status: once each, the newest last, a bounded number.
+func TestFailedAttemptsAreKeptInTheStatus(t *testing.T) {
+	at := func(minute int) *metav1.Time {
+		v := metav1.NewTime(time.Date(2026, 12, 9, 0, minute, 0, 0, time.UTC))
+		return &v
+	}
+	one := int32(1)
+	rel := &lifecyclev1alpha1.Release{}
+	log := &reconcilers.AttemptLog{}
+	r := &ReleaseReconciler{Attempts: log}
+
+	log.Record(lifecyclev1alpha1.FailedAttempt{Node: "cp1", Plan: "p", Pod: "b", Container: "drain", ExitCode: &one, At: at(2)},
+		lifecyclev1alpha1.FailedAttempt{Node: "cp2", Plan: "p", Pod: "a", Container: "upgrade", ExitCode: &one, At: at(1)})
+	r.keepAttempts(rel)
+	// The same pods are seen again at the next reconcile, with one new one.
+	log.Record(lifecyclev1alpha1.FailedAttempt{Node: "cp1", Plan: "p", Pod: "b", Container: "drain", ExitCode: &one, At: at(2)},
+		lifecyclev1alpha1.FailedAttempt{Node: "cp1", Plan: "p", Pod: "c", Container: "drain", ExitCode: &one, At: at(3)})
+	r.keepAttempts(rel)
+
+	if got := rel.Status.FailedAttempts; len(got) != 3 || got[0].Pod != "a" || got[1].Pod != "b" || got[2].Pod != "c" {
+		t.Fatalf("each attempt once, the newest last: %+v", got)
+	}
+
+	for i := range 30 {
+		log.Record(lifecyclev1alpha1.FailedAttempt{Node: "cp1", Plan: "p", Pod: fmt.Sprintf("more-%02d", i), At: at(10 + i)})
+	}
+	r.keepAttempts(rel)
+	if got := rel.Status.FailedAttempts; len(got) != lifecyclev1alpha1.MaxFailedAttempts || got[len(got)-1].Pod != "more-29" || got[0].Pod != "more-10" {
+		t.Errorf("the newest %d are kept: %d, first %s, last %s", lifecyclev1alpha1.MaxFailedAttempts, len(got), got[0].Pod, got[len(got)-1].Pod)
+	}
+
+	// Nothing new: the status is not touched (no write, no event).
+	before := rel.Status.DeepCopy()
+	r.keepAttempts(rel)
+	if !apiequality.Semantic.DeepEqual(before, &rel.Status) {
+		t.Error("nothing was seen, nothing may change")
 	}
 }

@@ -265,6 +265,35 @@ type PreflightStatus struct {
 	Checks []PreflightCheck `json:"checks,omitempty"`
 }
 
+// MaxFailedAttempts is the number of failed attempts that the status of a Release keeps.
+const MaxFailedAttempts = 20
+
+// FailedAttempt is one attempt of an upgrade job on a node that ended without success.
+type FailedAttempt struct {
+	// Node is the node that the attempt ran on.
+	Node string `json:"node"`
+	// Plan is the plan of the system upgrade controller that the job belongs to; it names the phase and the role.
+	Plan string `json:"plan"`
+	// Pod is the pod of the attempt.
+	Pod string `json:"pod"`
+	// Container is the container that ended without success ("drain", "cordon", "prepare", "upgrade"). Empty
+	// when the pod failed as a whole, e.g. because its node went away.
+	// +optional
+	Container string `json:"container,omitempty"`
+	// ExitCode is the exit code of the container.
+	// +optional
+	ExitCode *int32 `json:"exitCode,omitempty"`
+	// Reason is the reason that the kubelet gives ("Error", "OOMKilled", "ContainerStatusUnknown", "NodeLost").
+	// +optional
+	Reason string `json:"reason,omitempty"`
+	// Message is the termination message of the container or the message of the pod, shortened.
+	// +optional
+	Message string `json:"message,omitempty"`
+	// At is the time at which the container ended, when the kubelet reports it; otherwise when it was seen.
+	// +optional
+	At *metav1.Time `json:"at,omitempty"`
+}
+
 // ReleaseProgress says how far the upgrade to spec.version has come.
 //
 // Percent is computed in one way: every node counts two steps (its operating system and its Kubernetes
@@ -272,6 +301,10 @@ type PreflightStatus struct {
 // charts count one step each. Percent is the share of finished steps, rounded down; it is 100 only when the
 // release is applied. While the configuration of the components alone is reconciled, the nodes count no step.
 // Within one generation of the Release, Percent and NodesUpgraded do not go back.
+//
+// Once the release is applied, Percent stays 100 and NodesTotal and NodesUpgraded follow the nodes that the cluster
+// has: a machine that joins later and is being brought to the release (status.catchUp) counts as not upgraded until
+// it is, and a machine that leaves is no longer counted.
 type ReleaseProgress struct {
 	// Percent of the upgrade that is done, 0 to 100.
 	// +kubebuilder:validation:Minimum=0
@@ -330,6 +363,13 @@ type ReleaseStatus struct {
 	// CatchUp is set while nodes that joined after the release was applied are brought to it. Empty otherwise.
 	// +optional
 	CatchUp *CatchUpStatus `json:"catchUp,omitempty"`
+	// FailedAttempts holds the attempts of upgrade jobs on nodes that ended without success, the newest last, at
+	// most MaxFailedAttempts of them. An attempt that failed is not a failed upgrade: the job tries again by itself
+	// (a node that lost power during its upgrade boots the system it ran before, and the next attempt starts
+	// over). The plans, their jobs and the pods with their logs are removed when a phase has succeeded; what an
+	// attempt failed on is kept here. The list belongs to the generation of the Release.
+	// +optional
+	FailedAttempts []FailedAttempt `json:"failedAttempts,omitempty"`
 	// ObservedGeneration is the latest generation observed by the controller. Meant for internal use only.
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 }

@@ -68,6 +68,11 @@ const requeueInterval = 30 * time.Second
 // preflightRetryInterval is the time after which failed pre-flight checks are made again.
 const preflightRetryInterval = time.Minute
 
+// preflightSettleInterval is the time after which checks without a verdict are made again: the free space of a
+// node is compared with a reading that is at least preflight.SettleAfter old. The two seconds on top cover the
+// time of the last run being kept in whole seconds.
+const preflightSettleInterval = preflight.SettleAfter + 2*time.Second
+
 // PreflightRunner makes the checks that run before an upgrade changes anything.
 type PreflightRunner interface {
 	Run(ctx context.Context, release *lifecyclev1alpha1.Release) *lifecyclev1alpha1.PreflightStatus
@@ -109,6 +114,13 @@ type ReleaseReconciler struct {
 	// Preflight makes the checks that run before an upgrade changes anything. Optional: without it an upgrade
 	// starts unchecked, as it did before the checks existed.
 	Preflight PreflightRunner
+
+	// Now returns the current time. Nil means time.Now.
+	Now func() time.Time
+
+	// Attempts holds the attempts of upgrade jobs that ended without success, as the plan reconciler saw them
+	// during this reconcile. They are kept in the status of the Release. Nil: nothing is kept.
+	Attempts *reconcilers.AttemptLog
 }
 
 // +kubebuilder:rbac:groups=lifecycle.suse.com,resources=releases,verbs=get;list;watch;create;update;patch;delete
@@ -196,6 +208,7 @@ func (r *ReleaseReconciler) reconcileNormal(ctx context.Context, release *lifecy
 		// The outcome of the checks and the progress belong to the generation that they were made for.
 		release.Status.Preflight = nil
 		release.Status.Progress = nil
+		release.Status.FailedAttempts = nil
 		if release.Status.Version != "" && release.Status.Version == release.Spec.Version {
 			// The Release was edited without a change of its version, which is applied: what can differ is
 			// the configuration of its components. No node is visited for that.
@@ -227,6 +240,7 @@ func (r *ReleaseReconciler) reconcileNormal(ctx context.Context, release *lifecy
 	// config is known once the release manifest has been resolved; the progress is computed with what is known.
 	var config *upgrade.Config
 	defer func() {
+		r.keepAttempts(release)
 		updateAppliedCondition(release, r.Pipeline.Phases())
 		if wasApplied {
 			r.keepApplied(ctx, release, appliedConditions, appliedProgress, config)
@@ -239,12 +253,8 @@ func (r *ReleaseReconciler) reconcileNormal(ctx context.Context, release *lifecy
 	configOnly := componentsOnly(release, r.Pipeline.Phases())
 
 	if r.Preflight != nil && !configOnly {
-		if blocked := r.runPreflight(ctx, release); blocked {
-			if release.Status.Preflight != nil && release.Status.Preflight.Pending {
-				// A second reading is due soon.
-				return ctrl.Result{RequeueAfter: preflight.SettleAfter + 5*time.Second}, nil
-			}
-			return ctrl.Result{RequeueAfter: preflightRetryInterval}, nil
+		if blocked, again := r.runPreflight(ctx, release); blocked {
+			return ctrl.Result{RequeueAfter: again}, nil
 		}
 	}
 
@@ -368,10 +378,12 @@ func (r *ReleaseReconciler) keepApplied(ctx context.Context, release *lifecyclev
 
 	if len(messages) == 0 {
 		release.Status.CatchUp = nil
+		r.recountNodes(ctx, release, 0)
 		return
 	}
 
 	catchUp := &lifecyclev1alpha1.CatchUpStatus{Message: strings.Join(messages, "; "), Failed: failed, Nodes: r.nodesBehind(ctx, release, config)}
+	r.recountNodes(ctx, release, len(catchUp.Nodes))
 	if previous := release.Status.CatchUp; previous != nil && previous.Since != nil {
 		catchUp.Since = previous.Since
 	} else {
@@ -379,6 +391,73 @@ func (r *ReleaseReconciler) keepApplied(ctx context.Context, release *lifecyclev
 		catchUp.Since = &now
 	}
 	release.Status.CatchUp = catchUp
+}
+
+// recountNodes brings the node counts of the progress of an applied Release to the nodes that the cluster has
+// now: a cluster that was upgraded with five nodes and has four since must not read "5 of 5 nodes upgraded" (RUN-D,
+// finding 11). behind is the number of nodes that are being brought to the release (status.catchUp); the others
+// count as upgraded. The percentage and the phase of the upgrade that has ended are not touched.
+func (r *ReleaseReconciler) recountNodes(ctx context.Context, release *lifecyclev1alpha1.Release, behind int) {
+	progress := release.Status.Progress
+	if progress == nil || progress.Percent != 100 {
+		return
+	}
+
+	nodes := &corev1.NodeList{}
+	if err := r.List(ctx, nodes); err != nil || len(nodes.Items) == 0 {
+		return
+	}
+
+	total := int32(len(nodes.Items))
+	upgraded := total - int32(behind)
+	if upgraded < 0 {
+		upgraded = 0
+	}
+	if progress.NodesTotal == total && progress.NodesUpgraded == upgraded {
+		return
+	}
+
+	progress.NodesTotal, progress.NodesUpgraded = total, upgraded
+	progress.Summary = fmt.Sprintf("%d of %d nodes upgraded (%d%%), phase %s", upgraded, total, progress.Percent, progress.Phase)
+}
+
+// keepAttempts moves the failed attempts that the plan reconciler saw into the status of the Release: the newest
+// last, each pod and container once, at most MaxFailedAttempts.
+func (r *ReleaseReconciler) keepAttempts(release *lifecyclev1alpha1.Release) {
+	if r.Attempts == nil {
+		return
+	}
+
+	seen := r.Attempts.Drain()
+	if len(seen) == 0 {
+		return
+	}
+
+	kept := slices.Clone(release.Status.FailedAttempts)
+	for _, attempt := range seen {
+		known := slices.ContainsFunc(kept, func(k lifecyclev1alpha1.FailedAttempt) bool {
+			return k.Pod == attempt.Pod && k.Container == attempt.Container
+		})
+		if !known {
+			kept = append(kept, attempt)
+		}
+	}
+	if len(kept) == len(release.Status.FailedAttempts) {
+		return
+	}
+
+	slices.SortStableFunc(kept, func(a, b lifecyclev1alpha1.FailedAttempt) int {
+		switch {
+		case a.At == nil || b.At == nil:
+			return 0
+		default:
+			return a.At.Compare(b.At.Time)
+		}
+	})
+	if len(kept) > lifecyclev1alpha1.MaxFailedAttempts {
+		kept = kept[len(kept)-lifecyclev1alpha1.MaxFailedAttempts:]
+	}
+	release.Status.FailedAttempts = kept
 }
 
 // nodesBehind names the nodes that do not run the release: their kubelet reports another Kubernetes version, or
@@ -443,15 +522,25 @@ func (r *ReleaseReconciler) mapNodeToRelease(ctx context.Context, _ client.Objec
 //
 // A Lifecycle Manager that takes over an upgrade which an older version has already started on the nodes or the
 // charts does not hold it up: stopping an upgrade half way is worse than not having checked it.
-func (r *ReleaseReconciler) runPreflight(ctx context.Context, release *lifecyclev1alpha1.Release) bool {
+//
+// The checks are made at most once per interval (preflightSettleInterval without a verdict, preflightRetryInterval
+// after a failure), whatever asks for the reconcile. Every run writes status.preflight.checkedAt, and that write is
+// itself an event for the watch on the Release: without the interval one run started the next, every two seconds,
+// each reading the kubelet statistics of every node (RUN-D, finding 3). Between two runs the outcome of the last one
+// stands. It returns whether the upgrade is held, and after what time to look again.
+func (r *ReleaseReconciler) runPreflight(ctx context.Context, release *lifecyclev1alpha1.Release) (bool, time.Duration) {
 	if apimeta.IsStatusConditionTrue(release.Status.Conditions, lifecyclev1alpha1.ConditionPreflightPassed) {
-		return false
+		return false, 0
 	}
 
 	if upgradeStarted(release, r.Pipeline.Phases()) {
 		setCondition(release, lifecyclev1alpha1.ConditionPreflightPassed, metav1.ConditionTrue, lifecyclev1alpha1.UpgradeSkipped,
 			"The upgrade had started before a Lifecycle Manager with pre-flight checks took over; it is not held up")
-		return false
+		return false, 0
+	}
+
+	if wait := r.preflightNotDueFor(release); wait > 0 {
+		return true, wait
 	}
 
 	status := r.Preflight.Run(ctx, release)
@@ -461,13 +550,13 @@ func (r *ReleaseReconciler) runPreflight(ctx context.Context, release *lifecycle
 		// No verdict yet: nothing failed, and nothing may start. The upgrade is not reported as failed.
 		setCondition(release, lifecyclev1alpha1.ConditionPreflightPassed, metav1.ConditionFalse,
 			lifecyclev1alpha1.UpgradePending, preflight.Summary(status))
-		return true
+		return true, preflightSettleInterval
 	}
 
 	if status == nil || status.Passed {
 		setCondition(release, lifecyclev1alpha1.ConditionPreflightPassed, metav1.ConditionTrue,
 			lifecyclev1alpha1.UpgradeSucceeded, preflight.Summary(status))
-		return false
+		return false, 0
 	}
 
 	log.FromContext(ctx).Info("Pre-flight checks failed, the upgrade does not start", "version", release.Spec.Version,
@@ -475,7 +564,35 @@ func (r *ReleaseReconciler) runPreflight(ctx context.Context, release *lifecycle
 	setCondition(release, lifecyclev1alpha1.ConditionPreflightPassed, metav1.ConditionFalse,
 		lifecyclev1alpha1.UpgradeFailed, preflight.Summary(status))
 
-	return true
+	return true, preflightRetryInterval
+}
+
+// preflightNotDueFor returns how long the outcome of the last run of the checks still stands. Zero when the checks
+// have not been made for this generation of the Release, or when the last run is old enough.
+func (r *ReleaseReconciler) preflightNotDueFor(release *lifecyclev1alpha1.Release) time.Duration {
+	last := release.Status.Preflight
+	if last == nil || last.CheckedAt == nil || last.Passed || last.Version != release.Spec.Version ||
+		apimeta.FindStatusCondition(release.Status.Conditions, lifecyclev1alpha1.ConditionPreflightPassed) == nil {
+		return 0
+	}
+
+	interval := preflightRetryInterval
+	if last.Pending {
+		interval = preflightSettleInterval
+	}
+
+	now := time.Now
+	if r.Now != nil {
+		now = r.Now
+	}
+
+	since := now().Sub(last.CheckedAt.Time)
+	if since < 0 || since >= interval {
+		// A time in the future is a clock that was set back: do not wait on it.
+		return 0
+	}
+
+	return interval - since
 }
 
 // autoUpgrade upgrades the LCM charts to the target release and returns the resulting LCM phase status.

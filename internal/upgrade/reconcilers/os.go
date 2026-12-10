@@ -330,7 +330,15 @@ func (r *OSReconciler) Reconcile(ctx context.Context, config *upgrade.Config) (*
 	// The operating system of a worker node does not depend on that of the control plane nodes, so the
 	// worker plan does not have to wait for the control plane plan when the control plane stays available.
 	// A worker node that also gets a new Kubernetes version in its pass must wait for all control plane nodes.
-	concurrent := hasHighlyAvailableControlPlane(nodes) && !onePass
+	//
+	// One case is left out: a worker plan that takes every worker node of the cluster at once (the usual case is a
+	// cluster with one worker). While that plan runs nothing but control plane nodes is schedulable, so it must not
+	// run while a control plane node is cordoned or rebooting as well. The plans then run in sequence and the worker
+	// plan waits until the control plane nodes are back, as it does with a single control plane node.
+	// With a single control plane node nothing changes: the plans run in sequence already.
+	highlyAvailable := hasHighlyAvailableControlPlane(nodes)
+	lastWorker := highlyAvailable && len(plans) > 1 && takesEveryWorker(plans[len(plans)-1], nodes, exclude)
+	concurrent := highlyAvailable && !onePass && !lastWorker
 
 	// reconcile each plan in the prepared list.
 	var pending *upgrade.PhaseStatus
@@ -338,7 +346,9 @@ func (r *OSReconciler) Reconcile(ctx context.Context, config *upgrade.Config) (*
 		// One pass: a worker node takes the Kubernetes version of the release with its reboot, which it may only do
 		// when the control plane is on that version and serves. A completed control plane plan says that the jobs
 		// have ended, not that every control plane node is back, so the worker plan is not created before they are.
-		if onePass && i > 0 {
+		//
+		// The same holds for a worker plan that takes every worker node at once (see lastWorker above).
+		if (onePass || lastWorker) && i > 0 {
 			hold, err := r.holdWorkerPlan(ctx, p, nodes)
 			if err != nil {
 				return nil, err
@@ -553,6 +563,33 @@ func hasHighlyAvailableControlPlane(nodes []corev1.Node) bool {
 	return controlPlanes > 1
 }
 
+// takesEveryWorker reports whether the given worker plan upgrades all worker nodes of the cluster at the same time:
+// the nodes it selects (the workers that are not excluded, by hostname) are all the workers there are, and its
+// concurrency covers them. A cluster without worker nodes has none to take.
+//
+// With 3 + 1 nodes and the plans side by side, the only worker and one of three control plane nodes were cordoned
+// together for about 3.5 min (lab run L11c).
+func takesEveryWorker(wkPlan *upgradecattlev1.Plan, nodes []corev1.Node, exclude []string) bool {
+	var workers, selected int64
+	for i := range nodes {
+		node := &nodes[i]
+		if _, isControlPlane := node.Labels[plan.ControlPlaneLabel]; isControlPlane {
+			continue
+		}
+		workers++
+
+		hostname := node.Labels[corev1.LabelHostname]
+		if hostname == "" {
+			hostname = node.Name
+		}
+		if !slices.Contains(exclude, hostname) {
+			selected++
+		}
+	}
+
+	return workers > 0 && selected == workers && wkPlan.Spec.Concurrency >= workers
+}
+
 // combinePlanStatus merges the status of a plan that has not completed into the status
 // of the plans that have been looked at before it. A failed plan makes the combined status failed.
 func combinePlanStatus(combined, status *upgrade.PhaseStatus) *upgrade.PhaseStatus {
@@ -570,7 +607,8 @@ func combinePlanStatus(combined, status *upgrade.PhaseStatus) *upgrade.PhaseStat
 
 // preparePlans determines which types of SUC Plans does the cluster need and returns a list of ordered SUC plans ready for reconciliation,
 // together with the nodes of the cluster. Control plane plans are always ordered before worker plans. With a single control plane node all
-// control-plane nodes are upgraded before any worker upgrade operation starts, otherwise both node types are upgraded at the same time.
+// control-plane nodes are upgraded before any worker upgrade operation starts, otherwise both node types are upgraded at the same time,
+// unless the worker plan would take every worker node at once (see takesEveryWorker).
 //
 // With the one pass option, and as long as a node does not run the Kubernetes version of the release, the plans also bring
 // the nodes to that version and the returned flag is set: the worker plan then has to wait for the control plane plan.

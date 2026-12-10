@@ -41,6 +41,11 @@ func TestNodePlansCarryTheRolloutOptions(t *testing.T) {
 		{ObjectMeta: metav1.ObjectMeta{Name: "cp2", Labels: map[string]string{plan.ControlPlaneLabel: "true"}}, Status: corev1.NodeStatus{NodeInfo: corev1.NodeSystemInfo{KubeletVersion: "v1.37.1+rke2r1"}}},
 		{ObjectMeta: metav1.ObjectMeta{Name: "worker1"}, Status: corev1.NodeStatus{NodeInfo: corev1.NodeSystemInfo{KubeletVersion: "v1.37.1+rke2r1"}}},
 	}
+	// The only worker is upgraded when the control plane nodes are ready and schedulable (two control plane nodes and
+	// a worker plan that takes every worker), so the nodes of this test say that they are ready.
+	for _, node := range nodes {
+		node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
+	}
 	c := testutil.NewFakeClient(testutil.NewTestScheme(), nodes[0], nodes[1], nodes[2])
 
 	config := testutil.NewTestConfig(

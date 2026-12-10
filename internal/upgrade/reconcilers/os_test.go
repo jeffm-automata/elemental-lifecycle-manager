@@ -420,6 +420,122 @@ var _ = Describe("OSReconciler", func() {
 			})
 		})
 
+		Context("with several control-plane nodes and a worker plan that takes every worker", func() {
+			var reconciled []string
+
+			inProgressControlPlane := func(ctx context.Context, desired *upgradecattlev1.Plan) (*reconcilers.PlanResult, error) {
+				reconciled = append(reconciled, desired.Name)
+				state := lifecyclev1alpha1.PlanComplete
+				if strings.Contains(desired.Name, "control-plane") {
+					state = lifecyclev1alpha1.UpgradeInProgress
+				}
+				return &reconcilers.PlanResult{Status: &upgrade.PhaseStatus{State: state, Message: desired.Name}, Nodes: []corev1.Node{}}, nil
+			}
+			allComplete := func(ctx context.Context, desired *upgradecattlev1.Plan) (*reconcilers.PlanResult, error) {
+				reconciled = append(reconciled, desired.Name)
+				return &reconcilers.PlanResult{
+					Status: &upgrade.PhaseStatus{State: lifecyclev1alpha1.PlanComplete, Message: testPlanCompleted},
+					Nodes:  []corev1.Node{},
+				}, nil
+			}
+
+			BeforeEach(func() {
+				reconciled = nil
+				for _, name := range []string{"cp1", "cp2", "cp3"} {
+					Expect(fakeClient.Create(ctx, testutil.NewTestNode(name, true))).To(Succeed())
+				}
+				Expect(fakeClient.Create(ctx, testutil.NewTestNode("worker1", false))).To(Succeed())
+			})
+
+			It("should not start the plan of the only worker while the control-plane plan is in progress", func() {
+				mockPlanRec.ReconcileFn = inProgressControlPlane
+
+				status, err := reconciler.Reconcile(ctx, config)
+
+				Expect(err).NotTo(HaveOccurred())
+				Expect(reconciled).To(HaveLen(1))
+				Expect(reconciled[0]).To(ContainSubstring("control-plane"))
+				Expect(status.State).To(Equal(lifecyclev1alpha1.UpgradeInProgress))
+			})
+
+			It("should hold the plan of the only worker while a control-plane node is not back", func() {
+				cp := &corev1.Node{}
+				Expect(fakeClient.Get(ctx, client.ObjectKey{Name: "cp3"}, cp)).To(Succeed())
+				cp.Spec.Unschedulable = true
+				Expect(fakeClient.Update(ctx, cp)).To(Succeed())
+				mockPlanRec.ReconcileFn = allComplete
+
+				status, err := reconciler.Reconcile(ctx, config)
+
+				Expect(err).NotTo(HaveOccurred())
+				Expect(reconciled).To(HaveLen(1))
+				Expect(status.State).To(Equal(lifecyclev1alpha1.UpgradeInProgress))
+				Expect(status.Message).To(ContainSubstring("waiting for them to be ready and schedulable before worker nodes are upgraded: cp3"))
+			})
+
+			It("should upgrade the only worker once the control-plane nodes are back", func() {
+				mockPlanRec.ReconcileFn = allComplete
+
+				status, err := reconciler.Reconcile(ctx, config)
+
+				Expect(err).NotTo(HaveOccurred())
+				Expect(reconciled).To(HaveLen(2))
+				Expect(reconciled[1]).To(ContainSubstring("worker"))
+				Expect(status.State).To(Equal(lifecyclev1alpha1.UpgradeSucceeded))
+			})
+
+			It("should also wait when two workers are upgraded at the same time and there are only two", func() {
+				Expect(fakeClient.Create(ctx, testutil.NewTestNode("worker2", false))).To(Succeed())
+				config.OS.WorkerConcurrency = 2
+				mockPlanRec.ReconcileFn = inProgressControlPlane
+
+				_, err := reconciler.Reconcile(ctx, config)
+
+				Expect(err).NotTo(HaveOccurred())
+				Expect(reconciled).To(HaveLen(1))
+			})
+
+			It("should run the plans side by side when a second worker stays in service", func() {
+				Expect(fakeClient.Create(ctx, testutil.NewTestNode("worker2", false))).To(Succeed())
+				mockPlanRec.ReconcileFn = inProgressControlPlane
+
+				_, err := reconciler.Reconcile(ctx, config)
+
+				Expect(err).NotTo(HaveOccurred())
+				Expect(reconciled).To(HaveLen(2))
+			})
+		})
+
+		Context("the worker plan and the worker nodes of the cluster", func() {
+			workerPlan := func(concurrency int64) *upgradecattlev1.Plan {
+				p := &upgradecattlev1.Plan{}
+				p.Spec.Concurrency = concurrency
+				return p
+			}
+			nodes := func(workers ...string) []corev1.Node {
+				list := []corev1.Node{*testutil.NewTestNode("cp1", true), *testutil.NewTestNode("cp2", true)}
+				for _, name := range workers {
+					list = append(list, *testutil.NewTestNode(name, false))
+				}
+				return list
+			}
+
+			It("should say whether the plan takes every worker at once", func() {
+				Expect(reconcilers.TakesEveryWorker(workerPlan(1), nodes("w1"), nil)).To(BeTrue())
+				Expect(reconcilers.TakesEveryWorker(workerPlan(1), nodes("w1", "w2"), nil)).To(BeFalse())
+				Expect(reconcilers.TakesEveryWorker(workerPlan(2), nodes("w1", "w2"), nil)).To(BeTrue())
+				Expect(reconcilers.TakesEveryWorker(workerPlan(5), nodes("w1", "w2", "w3"), nil)).To(BeTrue())
+				Expect(reconcilers.TakesEveryWorker(workerPlan(2), nodes("w1", "w2", "w3"), nil)).To(BeFalse())
+				// no worker nodes: nothing to take
+				Expect(reconcilers.TakesEveryWorker(workerPlan(1), nodes(), nil)).To(BeFalse())
+				// a worker that runs the image already is not selected by the plan and stays in service
+				Expect(reconcilers.TakesEveryWorker(workerPlan(2), nodes("w1", "w2"), []string{"w2"})).To(BeFalse())
+				Expect(reconcilers.TakesEveryWorker(workerPlan(1), nodes("w1"), []string{"w1"})).To(BeFalse())
+				// an excluded control plane node does not count
+				Expect(reconcilers.TakesEveryWorker(workerPlan(1), nodes("w1"), []string{"cp1"})).To(BeTrue())
+			})
+		})
+
 		Context("pulling the OS image in advance", func() {
 			const prePullName = "elemental-os-prepull-v1-0-0"
 

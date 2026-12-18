@@ -115,6 +115,16 @@ preflight:
   enabled: true
   minFreeDiskGiB: 5
 
+# How many nodes pull the OS image of a release in advance at the same time (the pre-pull plan; it neither cordons nor
+# drains). Empty or 0 keeps the controller's default of 5.
+#
+# CARRIED BUILD (0.3.1-e3p.16, R3FIX): 2. In the lab all four nodes of a 3 + 1 cluster unpacked the image at once on
+# shared storage; etcd slowed down on every node and Rancher lost the cluster agent's tunnel four times in that window.
+# The first control plane node to be upgraded pulls the image itself in its prepare step, so a lower number costs no
+# time there; with many nodes it can leave later nodes to pull the image in their own turn.
+prePull:
+  concurrency: 2
+
 extraArgs: []
 extraEnv: []
 extraVolumes: []

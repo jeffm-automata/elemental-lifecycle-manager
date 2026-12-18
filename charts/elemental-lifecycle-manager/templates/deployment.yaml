@@ -78,6 +78,10 @@ spec:
             {{- end }}
             - name: ELEMENTAL_PREFLIGHT_MIN_FREE_DISK_GIB
               value: {{ .Values.preflight.minFreeDiskGiB | quote }}
+            {{- with .Values.prePull.concurrency }}
+            - name: ELEMENTAL_PREPULL_CONCURRENCY
+              value: {{ . | quote }}
+            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

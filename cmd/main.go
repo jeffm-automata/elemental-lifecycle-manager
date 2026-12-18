@@ -260,6 +260,13 @@ func main() {
 	osReconciler.PackagedComponents = packagedComponentsHandler
 	// Without the image of this process the nodes can not be asked, and every node is visited as before.
 	osReconciler.ProbeImage = os.Getenv("LCM_IMAGE")
+	// How many nodes pull the OS image in advance at the same time. Unset or not a positive number: the plan's default.
+	if n, err := reconcilers.ParsePrePullConcurrency(os.Getenv("ELEMENTAL_PREPULL_CONCURRENCY")); err != nil {
+		setupLog.Error(err, "ELEMENTAL_PREPULL_CONCURRENCY is ignored")
+	} else if n > 0 {
+		osReconciler.PrePullConcurrency = n
+		setupLog.Info("The OS image is pulled in advance on a limited number of nodes at a time", "concurrency", n)
+	}
 	// The role of the Lifecycle Manager lets it list pods, not watch them: no cache.
 	osReconciler.PodReader = mgr.GetAPIReader()
 	kubernetesReconciler := reconcilers.NewKubernetesReconciler(k8sClient, sucPlanReconciler, packagedComponentsHandler)

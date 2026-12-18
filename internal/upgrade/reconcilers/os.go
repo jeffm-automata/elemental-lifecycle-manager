@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -61,10 +62,27 @@ type OSReconciler struct {
 	// ProbeTimeout is how long the answers of the nodes are waited for before the nodes that have not answered
 	// are upgraded as before. Zero means DefaultProbeTimeout.
 	ProbeTimeout time.Duration
+	// PrePullConcurrency is the number of nodes that pull the OS image in advance at the same time. Zero keeps the
+	// default of the plan (plan.OSPrePull). The pulls are not free: in the lab four nodes that unpacked the image at once
+	// on shared storage slowed etcd on every node and coincided with losses of the Rancher agent's tunnel (R3FIX).
+	PrePullConcurrency int64
 	// PodReader lists the pods of the probe. Nil means the client of the reconciler.
 	PodReader client.Reader
 	// Now returns the current time. Nil means time.Now.
 	Now func() time.Time
+}
+
+// ParsePrePullConcurrency reads a setting of OSReconciler.PrePullConcurrency (ELEMENTAL_PREPULL_CONCURRENCY): an empty
+// value means the default (0), anything else must be a positive number.
+func ParsePrePullConcurrency(value string) (int64, error) {
+	if strings.TrimSpace(value) == "" {
+		return 0, nil
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+	if err != nil || n < 1 {
+		return 0, fmt.Errorf("the pre-pull concurrency must be a positive number, not %q", value)
+	}
+	return n, nil
 }
 
 // DefaultProbeTimeout is how long the nodes are given to say which operating system image they run.
@@ -537,6 +555,9 @@ func (r *OSReconciler) ensurePrePull(ctx context.Context, config *upgrade.Config
 	}
 
 	prePull := plan.OSPrePull(releaseName, osConfig.Image, osConfig.Version, config.ReleaseVersion, kubernetesImage)
+	if r.PrePullConcurrency > 0 {
+		prePull.Spec.Concurrency = r.PrePullConcurrency
+	}
 	// A node that runs the image of the release has no use for it.
 	plan.ExcludeNodes(prePull, exclude)
 	if err := r.Create(ctx, prePull); err != nil && !apierrors.IsAlreadyExists(err) {

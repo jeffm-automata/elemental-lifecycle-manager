@@ -578,6 +578,30 @@ var _ = Describe("OSReconciler", func() {
 				Expect(prePull.Spec.Cordon).To(BeFalse())
 				Expect(prePull.Spec.Drain).To(BeNil())
 				Expect(prePull.Spec.Upgrade.Image).To(Equal(config.OS.Image))
+				Expect(prePull.Spec.Concurrency).To(Equal(int64(5)))
+			})
+
+			It("should read the setting of the pre-pull concurrency", func() {
+				for value, want := range map[string]int64{"": 0, " ": 0, "1": 1, "2": 2, " 3 ": 3} {
+					n, err := reconcilers.ParsePrePullConcurrency(value)
+					Expect(err).NotTo(HaveOccurred(), value)
+					Expect(n).To(Equal(want), value)
+				}
+				for _, value := range []string{"0", "-1", "two", "1.5"} {
+					_, err := reconcilers.ParsePrePullConcurrency(value)
+					Expect(err).To(HaveOccurred(), value)
+				}
+			})
+
+			It("should pull on as many nodes at a time as it is told", func() {
+				reconciler.PrePullConcurrency = 2
+
+				_, err := reconciler.Reconcile(ctx, config)
+				Expect(err).NotTo(HaveOccurred())
+
+				prePull := &upgradecattlev1.Plan{}
+				Expect(fakeClient.Get(ctx, client.ObjectKey{Namespace: plan.Namespace, Name: prePullName}, prePull)).To(Succeed())
+				Expect(prePull.Spec.Concurrency).To(Equal(int64(2)))
 			})
 
 			It("should tolerate a pre-pull plan that already exists", func() {

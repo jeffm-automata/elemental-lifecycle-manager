@@ -88,6 +88,26 @@ install_staged_kubernetes() {
     sync
     echo "Kubernetes $STAGED_VERSION is installed at $STAGED_BIN. It starts with the reboot into the new operating system."
 }
+
+# The node is rebooted by a transient systemd unit on the host that first ends Kubernetes in order, while the network is
+# still up: the API server of a control plane node then leaves the endpoints of the kubernetes Service at once, instead
+# of staying in them while the node goes down. The unit runs outside the pod of this step and ends this step with the
+# other containers. When the script cannot be written or the unit cannot be started, the node is rebooted directly.
+REBOOT_SCRIPT="${REBOOT_SCRIPT:-/run/elemental-upgrade-reboot.sh}"
+REBOOT_UNIT="${REBOOT_UNIT:-elemental-upgrade-reboot}"
+reboot_node() {
+    if cat > "$HOST$REBOOT_SCRIPT" <<'ELEMENTAL_STOP_AND_REBOOT'
+{{ .StopAndRebootScript }}ELEMENTAL_STOP_AND_REBOOT
+    then
+        if chroot /host systemd-run --quiet --no-block --collect --unit="$REBOOT_UNIT" \
+            --description="Elemental upgrade: stop Kubernetes and reboot" /bin/sh "$REBOOT_SCRIPT"; then
+            echo "The node is rebooted by the systemd unit $REBOOT_UNIT, which stops Kubernetes first."
+            return 0
+        fi
+    fi
+    echo "The systemd unit that stops Kubernetes before the reboot could not be started. The node is rebooted directly."
+    chroot /host reboot
+}
 {{ end }}
 if [ -n "$CURRENT" ]; then
 	# Extract the prefix (e.g. "uri: oci://") before the OS_IMAGE_REPO,
@@ -134,7 +154,7 @@ if ! install_staged_kubernetes; then
     exit 1
 fi
 
-chroot /host reboot
+reboot_node
 
 # This step must not report success: the job is done when a later pod finds the node on the target operating
 # system, which it can only do once the node is back and ready. A step that ended here before the node went

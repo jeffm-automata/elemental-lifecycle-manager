@@ -67,6 +67,12 @@ var osUpgradeScriptTpl string
 //go:embed templates/kubernetes-stage.sh.tpl
 var kubernetesStageScriptTpl string
 
+// stopAndRebootScript is run on the host, in a transient systemd unit, by the upgrade step of a one-pass OS plan in place
+// of a plain reboot: it ends Kubernetes on the node in order while the network is still up, and then reboots the node.
+//
+//go:embed templates/stop-kubernetes-and-reboot.sh
+var stopAndRebootScript string
+
 // OnePassAnnotation is set on the OS plans that also bring a node to the Kubernetes version it names.
 const OnePassAnnotation = "lifecycle.suse.com/one-pass-kubernetes"
 
@@ -409,14 +415,16 @@ func parseUpgradeScriptFor(osImage string, onePass bool) (string, error) {
 	}
 
 	data := struct {
-		FetchRemote    bool
-		OnePass        bool
-		OSImage        string
-		OSImageRepo    string
-		OSImageVersion string
+		FetchRemote         bool
+		OnePass             bool
+		OSImage             string
+		OSImageRepo         string
+		OSImageVersion      string
+		StopAndRebootScript string
 	}{
-		FetchRemote: fetchRemote(),
-		OnePass:     onePass,
+		FetchRemote:         fetchRemote(),
+		OnePass:             onePass,
+		StopAndRebootScript: stopAndRebootScript,
 		// The release marker of a freshly installed system names the OS image exactly
 		// as the release manifest does, so the reference is passed on unmodified.
 		OSImage:        osImage,

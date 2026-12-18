@@ -88,7 +88,7 @@ var _ = Describe("OS plans that upgrade Kubernetes in the same pass", func() {
 			Expect(script).To(ContainSubstring("if ! install_staged_kubernetes; then"))
 			// The binary is installed after the OS upgrade and before the reboot, and nothing follows the reboot but the wait.
 			Expect(strings.Index(script, `if ! upgrader "$INCOMING"`)).To(BeNumerically("<", strings.Index(script, "if ! install_staged_kubernetes")))
-			Expect(strings.Index(script, "if ! install_staged_kubernetes")).To(BeNumerically("<", strings.Index(script, "\nchroot /host reboot\n")))
+			Expect(strings.Index(script, "if ! install_staged_kubernetes")).To(BeNumerically("<", strings.Index(script, "\nreboot_node\n")))
 			Expect(script).To(HaveSuffix("exit 1\n"))
 		})
 
@@ -154,6 +154,23 @@ var _ = Describe("OS plans that upgrade Kubernetes in the same pass", func() {
 		return string(out), err
 	}
 
+	// systemdRunFails, when not empty, makes the fake chroot fail to start a transient systemd unit.
+	var systemdRunFails string
+	// lastChrootCalls holds the calls of chroot that the last run of the upgrade step made, one per line.
+	var lastChrootCalls string
+	BeforeEach(func() { systemdRunFails, lastChrootCalls = "", "" })
+
+	// askedToReboot says whether the recorded calls of chroot ask the node to reboot: through the transient unit that stops
+	// Kubernetes first, or directly.
+	askedToReboot := func(calls string) bool {
+		for call := range strings.SplitSeq(calls, "\n") {
+			if call == "/host reboot" || strings.HasPrefix(call, "/host systemd-run ") {
+				return true
+			}
+		}
+		return false
+	}
+
 	// runUpgradeWith runs the upgrade step against the fake node and reports whether the OS upgrade ran and whether the
 	// node was asked to reboot. With goesDown the reboot ends the step, as it does on a node: the step is killed.
 	runUpgradeWith := func(host string, upgraderFails, goesDown bool) (output string, upgraded, rebooted bool, err error) {
@@ -166,7 +183,10 @@ var _ = Describe("OS plans that upgrade Kubernetes in the same pass", func() {
 		if upgraderFails {
 			upgrader += "exit 1\n"
 		}
-		chroot := "#!/bin/sh\nprintf '%s' \"$*\" > \"$CALLS/chroot\"\n"
+		// Every call is recorded on a line of its own. The node is asked to reboot either through the systemd unit that
+		// stops Kubernetes first or, when that unit cannot be started, directly.
+		chroot := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$CALLS/chroot\"\n" +
+			"if [ \"$2\" = systemd-run ] && [ -n \"$SYSTEMD_RUN_FAILS\" ]; then exit 1; fi\n"
 		if goesDown {
 			// A step that ends with the reboot request is run in place of its shell: there is no step left to end,
 			// the exit status of the request is the result of the step.
@@ -181,11 +201,13 @@ var _ = Describe("OS plans that upgrade Kubernetes in the same pass", func() {
 			"CALLS=" + calls,
 			"REBOOT_WAIT=1",
 			"TEST_PID=" + strconv.Itoa(os.Getpid()),
+			"SYSTEMD_RUN_FAILS=" + systemdRunFails,
 			"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"),
 		}
 		out, err := cmd.CombinedOutput()
 
-		return string(out), read(filepath.Join(calls, "upgrader")) == osImage, read(filepath.Join(calls, "chroot")) == "/host reboot", err
+		lastChrootCalls = read(filepath.Join(calls, "chroot"))
+		return string(out), read(filepath.Join(calls, "upgrader")) == osImage, askedToReboot(lastChrootCalls), err
 	}
 
 	runUpgrade := func(host string, upgraderFails bool) (output string, upgraded, rebooted bool, err error) {
@@ -372,6 +394,69 @@ var _ = Describe("OS plans that upgrade Kubernetes in the same pass", func() {
 			Expect(rebooted).To(BeTrue())
 			Expect(read(filepath.Join(host, binPath))).To(Equal(oldBinary))
 			Expect(filepath.Join(host, binPath+".elemental-previous")).ToNot(BeAnExistingFile())
+		})
+
+		// R3FIX: a plain reboot left the API server of a control plane node in the endpoints of the kubernetes Service for
+		// 10 to 36 seconds while the node went down. The node is now rebooted by a transient unit on the host that stops
+		// Kubernetes in order first (stop-kubernetes-and-reboot.sh).
+		It("reboots the node through a transient systemd unit that stops Kubernetes first", func() {
+			host := newHost("")
+			out, err := runStage(host, newBinary, false, "")
+			Expect(err).ToNot(HaveOccurred(), out)
+
+			out, upgraded, rebooted, err := runUpgrade(host, false)
+			Expect(endedByReboot(err)).To(BeTrue(), out)
+			Expect(upgraded).To(BeTrue())
+			Expect(rebooted).To(BeTrue())
+			Expect(read(filepath.Join(host, "run", "elemental-upgrade-reboot.sh"))).To(Equal(stopAndRebootScript))
+			Expect(out).ToNot(ContainSubstring("rebooted directly"))
+		})
+
+		It("starts the unit with the script it has written, and does not reboot the node directly as well", func() {
+			host := newHost("")
+			out, err := runStage(host, newBinary, false, "")
+			Expect(err).ToNot(HaveOccurred(), out)
+
+			script, err := parseUpgradeScriptFor(osImage, true)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(script).To(ContainSubstring("<<'ELEMENTAL_STOP_AND_REBOOT'\n" + stopAndRebootScript + "ELEMENTAL_STOP_AND_REBOOT\n"))
+			Expect(stopAndRebootScript).ToNot(ContainSubstring("\nELEMENTAL_STOP_AND_REBOOT\n"))
+
+			out, _, _, err = runUpgradeWith(host, false, false)
+			Expect(err).To(HaveOccurred(), out)
+			Expect(out).To(ContainSubstring("rebooted by the systemd unit elemental-upgrade-reboot"))
+			Expect(lastChrootCalls).To(Equal("/host systemd-run --quiet --no-block --collect --unit=elemental-upgrade-reboot " +
+				"--description=Elemental upgrade: stop Kubernetes and reboot /bin/sh /run/elemental-upgrade-reboot.sh\n"))
+			Expect(out).To(ContainSubstring("is still up after 1 seconds"))
+		})
+
+		It("reboots the node directly when the transient unit cannot be started", func() {
+			systemdRunFails = "1"
+			host := newHost("")
+			out, err := runStage(host, newBinary, false, "")
+			Expect(err).ToNot(HaveOccurred(), out)
+
+			out, upgraded, rebooted, err := runUpgradeWith(host, false, false)
+			Expect(err).To(HaveOccurred(), out)
+			Expect(upgraded).To(BeTrue())
+			Expect(rebooted).To(BeTrue())
+			Expect(out).To(ContainSubstring("The node is rebooted directly"))
+			Expect(lastChrootCalls).To(HaveSuffix("\n/host reboot\n"))
+			Expect(read(filepath.Join(host, binPath))).To(Equal(newBinary))
+		})
+
+		It("reboots the node directly when the script cannot be written to the host", func() {
+			host := newHost("")
+			out, err := runStage(host, newBinary, false, "")
+			Expect(err).ToNot(HaveOccurred(), out)
+			// A directory where the script should go: it cannot be written.
+			Expect(os.MkdirAll(filepath.Join(host, "run", "elemental-upgrade-reboot.sh"), 0o755)).To(Succeed())
+
+			out, _, rebooted, err := runUpgradeWith(host, false, false)
+			Expect(err).To(HaveOccurred(), out)
+			Expect(rebooted).To(BeTrue())
+			Expect(out).To(ContainSubstring("The node is rebooted directly"))
+			Expect(lastChrootCalls).To(Equal("/host reboot\n"))
 		})
 
 		// The job of a node must not complete before the node is back: SUC would make the node schedulable and

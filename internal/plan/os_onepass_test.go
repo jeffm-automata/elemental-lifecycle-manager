@@ -42,6 +42,13 @@ var _ = Describe("OS plans that upgrade Kubernetes in the same pass", func() {
 		oldBinary      = "#!/bin/sh\necho 'rke2 version v1.37.1+rke2r1 (old)'\n"
 		newBinary      = "#!/bin/sh\necho 'rke2 version v1.37.2+rke2r1 (new)'\n"
 		ociDeployment  = "sourceOS:\n    uri: oci://%s\n"
+		// rebootWaitTail is how the upgrade step of every OS plan ends after it has asked for the reboot.
+		rebootWaitTail = "# This step must not report success: the job is done when a later pod finds the node on the target operating\n" +
+			"# system, which it can only do once the node is back and ready. A step that ended here before the node went\n" +
+			"# down would let the next node be taken out while this one is still restarting.\n" +
+			"sleep \"${REBOOT_WAIT:-900}\" || true\n" +
+			"echo \"ERROR: the node was asked to reboot but is still up after ${REBOOT_WAIT:-900} seconds.\"\n" +
+			"exit 1\n"
 	)
 
 	Describe("Plans", func() {
@@ -102,12 +109,15 @@ var _ = Describe("OS plans that upgrade Kubernetes in the same pass", func() {
 			Expect(worker.Spec.Prepare.Args[0]).To(ContainSubstring("get nodes --selector='node-role.kubernetes.io/control-plane'"))
 		})
 
-		It("leave the script of the plans without the option as it is", func() {
+		It("leave Kubernetes out of the script of the plans without the option", func() {
 			plain, err := parseUpgradeScript(osImage)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(plain).ToNot(ContainSubstring("staged"))
 			Expect(plain).ToNot(ContainSubstring("KUBERNETES_MARKER"))
-			Expect(plain).To(HaveSuffix("upgrader \"$INCOMING\" && chroot /host reboot\n"))
+			// The reboot is the same in both (R3FIX2): through the unit that stops Kubernetes first, and the step does not
+			// report success after it has asked for the reboot.
+			Expect(plain).To(ContainSubstring("upgrader \"$INCOMING\"; then\n"))
+			Expect(plain).To(HaveSuffix("reboot_node\n\n" + rebootWaitTail))
 		})
 	})
 

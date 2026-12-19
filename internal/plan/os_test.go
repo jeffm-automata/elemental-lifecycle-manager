@@ -36,12 +36,12 @@ import (
 
 var _ = Describe("OS plan tests", func() {
 	const (
-		releaseName           = "test-release"
-		releaseVersion        = "0.6.0"
-		osImage               = "registry.example.com/elemental-os:1.2.3"
-		osVersion             = "1.2.3"
-		drain                 = true
-		expectedUpgradeScript = `set -e
+		releaseName       = "test-release"
+		releaseVersion    = "0.6.0"
+		osImage           = "registry.example.com/elemental-os:1.2.3"
+		osVersion         = "1.2.3"
+		drain             = true
+		upgradeScriptHead = `set -e
 
 HOST="${HOST:-/host}"
 DEPLOYMENT="${DEPLOYMENT:-$HOST/etc/elemental/deployment.yaml}"
@@ -52,6 +52,30 @@ OS_VERSION="1.2.3"
 INCOMING="$OS_IMAGE_REPO:$OS_VERSION"
 CURRENT=$(grep -F "uri: oci://$OS_IMAGE_REPO" "$DEPLOYMENT" 2>/dev/null || true)
 SOURCE=$(grep -F "uri: " "$DEPLOYMENT" 2>/dev/null || true)
+
+# The node is rebooted by a transient systemd unit on the host that first ends Kubernetes in order, while the network is
+# still up: the API server of a control plane node then leaves the endpoints of the kubernetes Service at once, instead
+# of staying in them while the node goes down. This holds for both kinds of OS plan: the one that upgrades the OS only
+# (a release with the same Kubernetes version) and the one-pass plan. The unit runs outside the pod of this step and
+# ends this step with the other containers. When the script cannot be written or the unit cannot be started, the node
+# is rebooted directly.
+REBOOT_SCRIPT="${REBOOT_SCRIPT:-/run/elemental-upgrade-reboot.sh}"
+REBOOT_UNIT="${REBOOT_UNIT:-elemental-upgrade-reboot}"
+reboot_node() {
+    if cat > "$HOST$REBOOT_SCRIPT" <<'ELEMENTAL_STOP_AND_REBOOT'
+`
+		// The embedded stop-kubernetes-and-reboot.sh comes between the head and the tail.
+		upgradeScriptTail = `ELEMENTAL_STOP_AND_REBOOT
+    then
+        if chroot /host systemd-run --quiet --no-block --collect --unit="$REBOOT_UNIT" \
+            --description="Elemental upgrade: stop Kubernetes and reboot" /bin/sh "$REBOOT_SCRIPT"; then
+            echo "The node is rebooted by the systemd unit $REBOOT_UNIT, which stops Kubernetes first."
+            return 0
+        fi
+    fi
+    echo "The systemd unit that stops Kubernetes before the reboot could not be started. The node is rebooted directly."
+    chroot /host reboot
+}
 
 if [ -n "$CURRENT" ]; then
 	# Extract the prefix (e.g. "uri: oci://") before the OS_IMAGE_REPO,
@@ -83,9 +107,22 @@ case "$SOURCE" in
         ;;
 esac
 
-upgrader "$INCOMING" && chroot /host reboot
+if ! upgrader "$INCOMING"; then
+    echo "ERROR: the OS upgrade failed. The node is not rebooted."
+    exit 1
+fi
+
+reboot_node
+
+# This step must not report success: the job is done when a later pod finds the node on the target operating
+# system, which it can only do once the node is back and ready. A step that ended here before the node went
+# down would let the next node be taken out while this one is still restarting.
+sleep "${REBOOT_WAIT:-900}" || true
+echo "ERROR: the node was asked to reboot but is still up after ${REBOOT_WAIT:-900} seconds."
+exit 1
 `
 	)
+	expectedUpgradeScript := upgradeScriptHead + stopAndRebootScript + upgradeScriptTail
 
 	Describe("osControlPlaneName", func() {
 		It("generates correct name with sanitized version", func() {
@@ -392,7 +429,10 @@ installerImage: registry.example.com/elemental-os-iso:1.2.3
 				Expect(os.WriteFile(filepath.Join(host, "etc", "elemental", "release.yaml"), []byte(marker), 0o444)).To(Succeed())
 			}
 
-			// The script ends in 'upgrader <image> && chroot /host reboot'; both commands are replaced.
+			// The script runs 'upgrader <image>' and then asks for the reboot through 'chroot /host systemd-run ...'; both
+			// commands are replaced. The node does not go down here, so the step ends after REBOOT_WAIT with an error: it
+			// never reports success after it has asked for the reboot.
+			Expect(os.MkdirAll(filepath.Join(host, "run"), 0o755)).To(Succeed())
 			bin := GinkgoT().TempDir()
 			calls := GinkgoT().TempDir()
 			Expect(os.WriteFile(filepath.Join(bin, "upgrader"), []byte("#!/bin/sh\nprintf '%s' \"$1\" > \"$CALLS/upgrader\"\n"), 0o755)).To(Succeed())
@@ -402,10 +442,10 @@ installerImage: registry.example.com/elemental-os-iso:1.2.3
 			cmd.Env = []string{
 				"HOST=" + host,
 				"CALLS=" + calls,
+				"REBOOT_WAIT=0",
 				"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"),
 			}
-			out, err := cmd.CombinedOutput()
-			Expect(err).ToNot(HaveOccurred(), string(out))
+			out, runErr := cmd.CombinedOutput()
 
 			upgraded, err := os.ReadFile(filepath.Join(calls, "upgrader"))
 			if err != nil {
@@ -416,7 +456,15 @@ installerImage: registry.example.com/elemental-os-iso:1.2.3
 				Expect(os.IsNotExist(err)).To(BeTrue())
 			}
 
-			return string(out), string(upgraded), string(chroot) == "/host reboot"
+			rebooted = strings.HasPrefix(string(chroot), "/host systemd-run ")
+			if rebooted {
+				Expect(runErr).To(HaveOccurred(), string(out))
+				Expect(string(out)).To(ContainSubstring("is still up after 0 seconds"))
+				Expect(os.ReadFile(filepath.Join(host, "run", "elemental-upgrade-reboot.sh"))).To(BeEquivalentTo(stopAndRebootScript))
+			} else {
+				Expect(runErr).ToNot(HaveOccurred(), string(out))
+			}
+			return string(out), string(upgraded), rebooted
 		}
 
 		DescribeTable("skips the upgrade",
@@ -488,13 +536,124 @@ installerImage: registry.example.com/elemental-os-iso:1.2.3
 			Expect(os.Setenv("E3CTL_FETCH_REMOTE", "true")).To(Succeed())
 			DeferCleanup(os.Unsetenv, "E3CTL_FETCH_REMOTE")
 
-			old := `upgrader "$INCOMING" && chroot /host reboot`
-			new := `USE_LOCAL_IMAGES=false upgrader "$INCOMING" && chroot /host reboot`
+			old := `if ! upgrader "$INCOMING"; then`
+			new := `if ! USE_LOCAL_IMAGES=false upgrader "$INCOMING"; then`
 			expectedRemoteUpgradeScript := strings.Replace(expectedUpgradeScript, old, new, 1)
 
 			script, err := parseUpgradeScript(osImage)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(script).To(Equal(expectedRemoteUpgradeScript))
+		})
+	})
+
+	// An upgrade between two releases with the same Kubernetes version uses these plans, not the one-pass plans. Lab run L19
+	// found that it rebooted its nodes with a plain reboot, without the ordered stop of Kubernetes that the one-pass plans
+	// have. Both plans now reboot through the same transient unit and the same embedded script.
+	Describe("Reboot of an OS-only upgrade", func() {
+		const unitCall = "/host systemd-run --quiet --no-block --collect --unit=elemental-upgrade-reboot " +
+			"--description=Elemental upgrade: stop Kubernetes and reboot /bin/sh /run/elemental-upgrade-reboot.sh"
+
+		// run runs the upgrade step on a fake host that is due for an upgrade and returns its output, the calls of chroot
+		// (one per line), whether the OS upgrade ran and the error of the step.
+		run := func(host string, upgraderFails, systemdRunFails bool) (out, chrootCalls string, upgraded bool, err error) {
+			script, parseErr := parseUpgradeScript(osImage)
+			Expect(parseErr).ToNot(HaveOccurred())
+
+			Expect(os.MkdirAll(filepath.Join(host, "etc", "elemental"), 0o755)).To(Succeed())
+			Expect(os.WriteFile(filepath.Join(host, "etc", "elemental", "deployment.yaml"),
+				[]byte("sourceOS:\n  uri: oci://registry.example.com/elemental-os:1.0.0\n"), 0o444)).To(Succeed())
+
+			bin := GinkgoT().TempDir()
+			calls := GinkgoT().TempDir()
+			upgrader := "#!/bin/sh\nprintf '%s' \"$1\" > \"$CALLS/upgrader\"\n"
+			if upgraderFails {
+				upgrader += "exit 7\n"
+			}
+			chroot := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$CALLS/chroot\"\n"
+			if systemdRunFails {
+				chroot += "if [ \"$2\" = systemd-run ]; then exit 1; fi\n"
+			}
+			Expect(os.WriteFile(filepath.Join(bin, "upgrader"), []byte(upgrader), 0o755)).To(Succeed())
+			Expect(os.WriteFile(filepath.Join(bin, "chroot"), []byte(chroot), 0o755)).To(Succeed())
+
+			cmd := exec.Command(osUpgradeShell, "-c", script)
+			cmd.Env = []string{
+				"HOST=" + host,
+				"CALLS=" + calls,
+				"REBOOT_WAIT=0",
+				"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"),
+			}
+			output, err := cmd.CombinedOutput()
+			chrootContent, _ := os.ReadFile(filepath.Join(calls, "chroot"))
+			upgraderContent, _ := os.ReadFile(filepath.Join(calls, "upgrader"))
+			return string(output), string(chrootContent), string(upgraderContent) == osImage, err
+		}
+
+		It("is in the plans of the control plane nodes and of the worker nodes, with the script of the one-pass plans", func() {
+			cp, err := OSControlPlane(releaseName, osImage, osVersion, releaseVersion, drain)
+			Expect(err).ToNot(HaveOccurred())
+			wk, err := OSWorker(releaseName, osImage, osVersion, releaseVersion, drain, 1)
+			Expect(err).ToNot(HaveOccurred())
+			onePass, err := parseUpgradeScriptFor(osImage, true)
+			Expect(err).ToNot(HaveOccurred())
+
+			embedded := "<<'ELEMENTAL_STOP_AND_REBOOT'\n" + stopAndRebootScript + "ELEMENTAL_STOP_AND_REBOOT\n"
+			for _, script := range []string{cp.Spec.Upgrade.Args[0], wk.Spec.Upgrade.Args[0], onePass} {
+				Expect(script).To(ContainSubstring(embedded))
+				Expect(strings.Count(script, "Elemental upgrade: stop Kubernetes and reboot")).To(Equal(1))
+				Expect(script).To(ContainSubstring("\nreboot_node\n"))
+				Expect(script).To(HaveSuffix("exit 1\n"))
+			}
+		})
+
+		It("writes the script to the host and starts the unit, and does not reboot the node directly as well", func() {
+			host := GinkgoT().TempDir()
+			Expect(os.MkdirAll(filepath.Join(host, "run"), 0o755)).To(Succeed())
+
+			out, calls, upgraded, err := run(host, false, false)
+			Expect(upgraded).To(BeTrue())
+			Expect(calls).To(Equal(unitCall+"\n"), out)
+			Expect(os.ReadFile(filepath.Join(host, "run", "elemental-upgrade-reboot.sh"))).To(BeEquivalentTo(stopAndRebootScript))
+			Expect(out).To(ContainSubstring("rebooted by the systemd unit elemental-upgrade-reboot"))
+			// The job must not complete before the node is back: SUC would make the node schedulable and could take the
+			// next node out while this one is still stopping Kubernetes.
+			Expect(err).To(HaveOccurred(), out)
+			Expect(out).To(ContainSubstring("is still up after 0 seconds"))
+		})
+
+		It("reboots the node directly when the unit cannot be started", func() {
+			host := GinkgoT().TempDir()
+			Expect(os.MkdirAll(filepath.Join(host, "run"), 0o755)).To(Succeed())
+
+			out, calls, _, err := run(host, false, true)
+			Expect(err).To(HaveOccurred(), out)
+			Expect(calls).To(Equal(unitCall+"\n/host reboot\n"), out)
+			Expect(out).To(ContainSubstring("The node is rebooted directly"))
+		})
+
+		It("reboots the node directly when the script cannot be written to the host", func() {
+			// No /run on the fake host: the script cannot be written.
+			host := GinkgoT().TempDir()
+
+			out, calls, _, err := run(host, false, false)
+			Expect(err).To(HaveOccurred(), out)
+			Expect(calls).To(Equal("/host reboot\n"), out)
+			Expect(out).To(ContainSubstring("The node is rebooted directly"))
+		})
+
+		It("fails with exit code 1 and does not reboot when the OS upgrade fails", func() {
+			host := GinkgoT().TempDir()
+			Expect(os.MkdirAll(filepath.Join(host, "run"), 0o755)).To(Succeed())
+
+			out, calls, upgraded, err := run(host, true, false)
+			Expect(upgraded).To(BeTrue())
+			Expect(calls).To(BeEmpty(), out)
+			Expect(out).To(ContainSubstring("ERROR: the OS upgrade failed. The node is not rebooted."))
+			// Exit code 1 is how the step says that it failed by itself (internal/upgrade/reconcilers/plan.go podAttempts).
+			exitErr, ok := err.(*exec.ExitError)
+			Expect(ok).To(BeTrue(), out)
+			Expect(exitErr.ExitCode()).To(Equal(1))
+			Expect(filepath.Join(host, "run", "elemental-upgrade-reboot.sh")).ToNot(BeAnExistingFile())
 		})
 	})
 })

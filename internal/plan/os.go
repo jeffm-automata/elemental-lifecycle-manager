@@ -67,8 +67,9 @@ var osUpgradeScriptTpl string
 //go:embed templates/kubernetes-stage.sh.tpl
 var kubernetesStageScriptTpl string
 
-// stopAndRebootScript is run on the host, in a transient systemd unit, by the upgrade step of a one-pass OS plan in place
-// of a plain reboot: it ends Kubernetes on the node in order while the network is still up, and then reboots the node.
+// stopAndRebootScript is run on the host, in a transient systemd unit, by the upgrade step of every OS plan (one-pass or
+// not) in place of a plain reboot: it ends Kubernetes on the node in order while the network is still up, and then
+// reboots the node.
 //
 //go:embed templates/stop-kubernetes-and-reboot.sh
 var stopAndRebootScript string
@@ -394,7 +395,9 @@ func parseUpgradeScript(osImage string) (string, error) {
 }
 
 // parseUpgradeScriptFor returns the script of the upgrade step of an OS plan. With onePass the script also
-// installs the Kubernetes binary that the prepare step of the plan has staged, before it reboots the node.
+// installs the Kubernetes binary that the prepare step of the plan has staged, before it reboots the node. Either
+// script reboots the node through the transient unit that stops Kubernetes first, and never reports success after it
+// has asked for the reboot: the pod that follows on the node does, once the node is back on the target system.
 func parseUpgradeScriptFor(osImage string, onePass bool) (string, error) {
 	ref, err := name.NewTag(osImage, name.WeakValidation)
 	if err != nil {

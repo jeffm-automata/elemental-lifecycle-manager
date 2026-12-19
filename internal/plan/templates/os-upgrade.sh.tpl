@@ -89,10 +89,13 @@ install_staged_kubernetes() {
     echo "Kubernetes $STAGED_VERSION is installed at $STAGED_BIN. It starts with the reboot into the new operating system."
 }
 
+{{ end }}
 # The node is rebooted by a transient systemd unit on the host that first ends Kubernetes in order, while the network is
 # still up: the API server of a control plane node then leaves the endpoints of the kubernetes Service at once, instead
-# of staying in them while the node goes down. The unit runs outside the pod of this step and ends this step with the
-# other containers. When the script cannot be written or the unit cannot be started, the node is rebooted directly.
+# of staying in them while the node goes down. This holds for both kinds of OS plan: the one that upgrades the OS only
+# (a release with the same Kubernetes version) and the one-pass plan. The unit runs outside the pod of this step and
+# ends this step with the other containers. When the script cannot be written or the unit cannot be started, the node
+# is rebooted directly.
 REBOOT_SCRIPT="${REBOOT_SCRIPT:-/run/elemental-upgrade-reboot.sh}"
 REBOOT_UNIT="${REBOOT_UNIT:-elemental-upgrade-reboot}"
 reboot_node() {
@@ -108,7 +111,7 @@ reboot_node() {
     echo "The systemd unit that stops Kubernetes before the reboot could not be started. The node is rebooted directly."
     chroot /host reboot
 }
-{{ end }}
+
 if [ -n "$CURRENT" ]; then
 	# Extract the prefix (e.g. "uri: oci://") before the OS_IMAGE_REPO,
 	# so that it can be stripped in the next step.
@@ -155,12 +158,16 @@ if ! install_staged_kubernetes; then
 fi
 
 reboot_node
+{{ else }}if ! {{ if .FetchRemote }}USE_LOCAL_IMAGES=false {{ end }}upgrader "$INCOMING"; then
+    echo "ERROR: the OS upgrade failed. The node is not rebooted."
+    exit 1
+fi
 
+reboot_node
+{{ end }}
 # This step must not report success: the job is done when a later pod finds the node on the target operating
 # system, which it can only do once the node is back and ready. A step that ended here before the node went
 # down would let the next node be taken out while this one is still restarting.
 sleep "${REBOOT_WAIT:-900}" || true
 echo "ERROR: the node was asked to reboot but is still up after ${REBOOT_WAIT:-900} seconds."
 exit 1
-{{ else }}{{ if .FetchRemote }}USE_LOCAL_IMAGES=false {{ end }}upgrader "$INCOMING" && chroot /host reboot
-{{ end }}

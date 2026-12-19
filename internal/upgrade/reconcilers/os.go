@@ -30,6 +30,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -66,6 +67,10 @@ type OSReconciler struct {
 	// default of the plan (plan.OSPrePull). The pulls are not free: in the lab four nodes that unpacked the image at once
 	// on shared storage slowed etcd on every node and coincided with losses of the Rancher agent's tunnel (R3FIX).
 	PrePullConcurrency int64
+	// PrePullWait is how long the control plane plan is held back, at most, so that the control plane nodes have the
+	// OS image before the first of them is upgraded (see holdForPrePull). Zero does not hold the plan back: the first
+	// node then pulls the image in its own prepare step, as before.
+	PrePullWait time.Duration
 	// PodReader lists the pods of the probe. Nil means the client of the reconciler.
 	PodReader client.Reader
 	// Now returns the current time. Nil means time.Now.
@@ -84,6 +89,33 @@ func ParsePrePullConcurrency(value string) (int64, error) {
 	}
 	return n, nil
 }
+
+// DefaultPrePullWait is the longest time the control plane plan waits for the pull of the OS image in advance on the
+// control plane nodes, unless ELEMENTAL_PREPULL_WAIT says otherwise. In lab run L23 (3 + 1 nodes, two pulls at a
+// time) the last control plane node had the image 14.5 min after the pre-pull plan was created, while the node
+// upgraded first pulled it as well. When the wait is over the plan is created anyway: a node that is still pulling
+// then finishes that pull in its prepare step.
+const DefaultPrePullWait = 15 * time.Minute
+
+// ParsePrePullWait reads a setting of OSReconciler.PrePullWait (ELEMENTAL_PREPULL_WAIT): an empty value means
+// DefaultPrePullWait, 0 switches the wait off, anything else must be a positive Go duration such as 15m.
+func ParsePrePullWait(value string) (time.Duration, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return DefaultPrePullWait, nil
+	}
+	if value == "0" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(value)
+	if err != nil || d < 0 {
+		return 0, fmt.Errorf("the pre-pull wait must be 0 or a positive duration such as 15m, not %q", value)
+	}
+	return d, nil
+}
+
+// prePullStartedAnnotation holds the time at which the pre-pull plan was created.
+const prePullStartedAnnotation = "lifecycle.suse.com/prepull-started-at"
 
 // DefaultProbeTimeout is how long the nodes are given to say which operating system image they run.
 const DefaultProbeTimeout = 3 * time.Minute
@@ -358,6 +390,15 @@ func (r *OSReconciler) Reconcile(ctx context.Context, config *upgrade.Config) (*
 	lastWorker := highlyAvailable && len(plans) > 1 && takesEveryWorker(plans[len(plans)-1], nodes, exclude)
 	concurrent := highlyAvailable && !onePass && !lastWorker
 
+	// The first plan (the control plane plan) is created once its nodes have the OS image, or the wait is over.
+	hold, err := r.holdForPrePull(ctx, config, plans[0], nodes)
+	if err != nil {
+		return nil, err
+	}
+	if hold != nil {
+		return hold, nil
+	}
+
 	// reconcile each plan in the prepared list.
 	var pending *upgrade.PhaseStatus
 	for i, p := range plans {
@@ -526,11 +567,120 @@ func (r *OSReconciler) holdWorkerPlan(ctx context.Context, wkPlan *upgradecattle
 	}, nil
 }
 
+// holdForPrePull returns the status to report instead of creating the given first OS plan (the control plane plan),
+// or nil when the plan exists already or may be created.
+//
+// The system-upgrade-controller takes the nodes of a plan in an order of its own: a hash of the node, the plan and
+// its version. The pre-pull plan and the control plane plan are different plans, so the node that is upgraded first
+// is often one that the pre-pull plan has not visited yet. In lab run L23 that node then spent about 11.5 min of
+// its prepare step pulling the OS image itself, while the pre-pull plan pulled it on two other nodes: three pulls
+// from the registry at once, where the pre-pull concurrency was meant to allow two.
+//
+// The order of the control plane plan is not known before it exists (the hash includes its UID), so the plan waits
+// for every control plane node it would upgrade, not only for the first. With the order of L23 that costs about as
+// long as the first node spent pulling; with a luckier order it can cost one round of pulls more. PrePullWait bounds it.
+//
+// So the plan is created once the pre-pull plan has finished on every node that the plan would upgrade (the system-
+// upgrade-controller labels a node with the hash of a plan when its job there succeeded). It is created anyway when:
+//   - PrePullWait is zero, or PrePullWait has passed since the pre-pull plan was created;
+//   - there is no pre-pull plan (someone removed it), or it does not say when it was created;
+//   - a job of the pre-pull plan has failed: the prepare step of the upgrade job pulls the image, as without a pre-pull.
+//
+// A node that is not ready is not waited for: it can not pull, and the plan deals with it as before.
+func (r *OSReconciler) holdForPrePull(ctx context.Context, config *upgrade.Config, first *upgradecattlev1.Plan, nodes []corev1.Node) (*upgrade.PhaseStatus, error) {
+	if r.PrePullWait <= 0 || first == nil {
+		return nil, nil
+	}
+
+	err := r.Get(ctx, client.ObjectKeyFromObject(first), &upgradecattlev1.Plan{})
+	if err == nil {
+		// SUC applies a plan that exists: there is nothing left to hold back.
+		return nil, nil
+	}
+	if !apierrors.IsNotFound(err) {
+		return nil, fmt.Errorf("retrieving plan %q: %w", first.Name, err)
+	}
+
+	prePull := &upgradecattlev1.Plan{}
+	err = r.Get(ctx, client.ObjectKey{Namespace: plan.Namespace, Name: plan.OSPrePullName(config.OS.Version)}, prePull)
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("retrieving pre-pull plan: %w", err)
+	}
+
+	started := prePullStarted(prePull)
+	if started.IsZero() || prePullJobFailed(prePull) {
+		return nil, nil
+	}
+	left := r.PrePullWait - r.now().Sub(started)
+	if left <= 0 {
+		log.FromContext(ctx).Info("The OS image has not been pulled in advance on every control plane node in time; upgrading anyway",
+			"plan", first.Name, "waited", r.PrePullWait.String())
+		return nil, nil
+	}
+
+	firstNodes, err := metav1.LabelSelectorAsSelector(first.Spec.NodeSelector)
+	if err != nil {
+		return nil, fmt.Errorf("parsing node selector of plan %q: %w", first.Name, err)
+	}
+	prePullNodes, err := metav1.LabelSelectorAsSelector(prePull.Spec.NodeSelector)
+	if err != nil {
+		return nil, fmt.Errorf("parsing node selector of plan %q: %w", prePull.Name, err)
+	}
+
+	var missing []string
+	for i := range nodes {
+		node := &nodes[i]
+		nodeLabels := labels.Set(node.Labels)
+		if !firstNodes.Matches(nodeLabels) || !prePullNodes.Matches(nodeLabels) || !isNodeReady(node) {
+			continue
+		}
+		if prePull.Status.LatestHash == "" || node.Labels[upgradeapi.LabelPlanName(prePull.Name)] != prePull.Status.LatestHash {
+			missing = append(missing, node.Name)
+		}
+	}
+
+	if len(missing) == 0 {
+		return nil, nil
+	}
+	slices.Sort(missing)
+
+	return &upgrade.PhaseStatus{
+		State: lifecyclev1alpha1.UpgradeInProgress,
+		Message: fmt.Sprintf("Waiting for the OS image to be pulled in advance on the control plane nodes before the first is upgraded (at most %s more): %s",
+			left.Round(time.Second), strings.Join(missing, ", ")),
+	}, nil
+}
+
+// prePullStarted returns when the pre-pull plan was created: the time the Lifecycle Manager wrote on it, or else the
+// creation time of the object. Zero when neither is known.
+func prePullStarted(p *upgradecattlev1.Plan) time.Time {
+	if value := p.Annotations[prePullStartedAnnotation]; value != "" {
+		if t, err := time.Parse(time.RFC3339, value); err == nil {
+			return t
+		}
+	}
+	return p.CreationTimestamp.Time
+}
+
+// prePullJobFailed reports whether the system-upgrade-controller recorded a failed job of the plan.
+func prePullJobFailed(p *upgradecattlev1.Plan) bool {
+	for _, cond := range p.Status.Conditions {
+		if cond.Type == string(upgradecattlev1.PlanComplete) && cond.Status == corev1.ConditionFalse && cond.Reason == planReasonJobFailed {
+			return true
+		}
+	}
+	return false
+}
+
 // ensurePrePull makes sure that the SUC Plan which pulls the OS image on the nodes in advance exists.
 //
 // The Plan is created together with the first upgrade Plan and not again once the upgrade Plans exist, so that
-// a Plan that someone removed stays removed. Its status is not looked at: a node on which the pull in advance
-// did not work pulls the image in the prepare step of its upgrade job, as it would without this Plan.
+// a Plan that someone removed stays removed. The control plane plan waits for it for a limited time
+// (holdForPrePull); a node on which the pull in advance did not work pulls the image in the prepare step of its
+// upgrade job, as it would without this Plan.
 func (r *OSReconciler) ensurePrePull(ctx context.Context, config *upgrade.Config, exclude []string) error {
 	osConfig := config.OS
 	releaseName := config.ReleaseNamespacedName.Name
@@ -560,6 +710,8 @@ func (r *OSReconciler) ensurePrePull(ctx context.Context, config *upgrade.Config
 	}
 	// A node that runs the image of the release has no use for it.
 	plan.ExcludeNodes(prePull, exclude)
+	// The wait of the control plane plan for this plan is counted from here (holdForPrePull).
+	metav1.SetMetaDataAnnotation(&prePull.ObjectMeta, prePullStartedAnnotation, r.now().UTC().Format(time.RFC3339))
 	if err := r.Create(ctx, prePull); err != nil && !apierrors.IsAlreadyExists(err) {
 		return fmt.Errorf("creating plan %q: %w", prePull.Name, err)
 	}

@@ -181,7 +181,8 @@ func osPrePullName(version string) string {
 // The upgrade plans pull the image in the prepare step of each node, when it is the turn of that node. As nodes
 // are upgraded one after the other, the pulls add up in the duration of the upgrade. This plan neither cordons nor
 // drains a node and runs on several nodes at once, so that the image is already present on a node when its turn comes.
-// It is an optimisation only: the upgrade plans do not wait for it and still pull the image themselves if needed.
+// It is an optimisation only: the control plane plan waits for it for a limited time (OSReconciler.PrePullWait), and
+// the upgrade plans still pull the image themselves if needed.
 //
 // A non-empty kubernetesImage is pulled as well: it is the image of the Kubernetes upgrade that follows the OS upgrade,
 // which a node otherwise pulls after it has been cordoned and drained.

@@ -82,6 +82,10 @@ spec:
             - name: ELEMENTAL_PREPULL_CONCURRENCY
               value: {{ . | quote }}
             {{- end }}
+            {{- if not (kindIs "invalid" .Values.prePull.wait) }}
+            - name: ELEMENTAL_PREPULL_WAIT
+              value: {{ .Values.prePull.wait | toString | quote }}
+            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

@@ -267,6 +267,17 @@ func main() {
 		osReconciler.PrePullConcurrency = n
 		setupLog.Info("The OS image is pulled in advance on a limited number of nodes at a time", "concurrency", n)
 	}
+	// How long the control plane plan waits, at most, for the control plane nodes to have the OS image.
+	// Unset: the default.
+	if d, err := reconcilers.ParsePrePullWait(os.Getenv("ELEMENTAL_PREPULL_WAIT")); err != nil {
+		setupLog.Error(err, "ELEMENTAL_PREPULL_WAIT is ignored")
+		osReconciler.PrePullWait = reconcilers.DefaultPrePullWait
+	} else {
+		osReconciler.PrePullWait = d
+		if d == 0 {
+			setupLog.Info("The control plane plan does not wait for the OS image to be pulled in advance")
+		}
+	}
 	// The role of the Lifecycle Manager lets it list pods, not watch them: no cache.
 	osReconciler.PodReader = mgr.GetAPIReader()
 	kubernetesReconciler := reconcilers.NewKubernetesReconciler(k8sClient, sucPlanReconciler, packagedComponentsHandler)

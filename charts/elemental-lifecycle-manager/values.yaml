@@ -120,10 +120,16 @@ preflight:
 #
 # CARRIED BUILD (0.3.1-e3p.16, R3FIX): 2. In the lab all four nodes of a 3 + 1 cluster unpacked the image at once on
 # shared storage; etcd slowed down on every node and Rancher lost the cluster agent's tunnel four times in that window.
-# The first control plane node to be upgraded pulls the image itself in its prepare step, so a lower number costs no
-# time there; with many nodes it can leave later nodes to pull the image in their own turn.
+# With many nodes a lower number can leave later nodes to pull the image in their own turn.
+#
+# wait: how long the control plane plan waits, at most, until the pre-pull plan has finished on every control plane
+# node, so that the node upgraded first does not pull the image itself in its prepare step (lab run L23: about
+# 11.5 min, beside two pre-pulls). A Go duration such as 10m; "0" does not wait; empty (null) keeps the controller's
+# default of 15m.
+# CARRIED BUILD (0.3.1-e3p.18, R3FIX3): new.
 prePull:
   concurrency: 2
+  wait: null
 
 extraArgs: []
 extraEnv: []

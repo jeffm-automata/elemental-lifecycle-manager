@@ -25,9 +25,14 @@ import (
 )
 
 var _ = Describe("Node scope of the pre-pull plan and of the control plane plan", func() {
+	const (
+		excluded = "done1"
+		third    = "cp3"
+	)
+
 	It("narrows the pre-pull plan to the control plane nodes once, and widens it again, keeping the excluded nodes out", func() {
 		p := OSPrePull("r", "registry.example.com/os:v1", "v1", "1.0.0", "")
-		ExcludeNodes(p, []string{"done1"})
+		ExcludeNodes(p, []string{excluded})
 		before := len(p.Spec.NodeSelector.MatchExpressions)
 
 		Expect(IsControlPlaneFirst(p)).To(BeFalse())
@@ -41,7 +46,7 @@ var _ = Describe("Node scope of the pre-pull plan and of the control plane plan"
 		Expect(IsControlPlaneFirst(p)).To(BeFalse())
 		Expect(p.Spec.NodeSelector.MatchExpressions).To(HaveLen(before))
 		Expect(p.Spec.NodeSelector.MatchExpressions).To(ContainElement(metav1.LabelSelectorRequirement{
-			Key: hostnameLabel, Operator: metav1.LabelSelectorOpNotIn, Values: []string{"done1"},
+			Key: hostnameLabel, Operator: metav1.LabelSelectorOpNotIn, Values: []string{excluded},
 		}))
 	})
 
@@ -55,17 +60,17 @@ var _ = Describe("Node scope of the pre-pull plan and of the control plane plan"
 	It("limits a plan to some hostnames, replaces the limit, and removes it", func() {
 		p, err := OSControlPlane("r", "registry.example.com/os:v1", "v1", "1.0.0", true)
 		Expect(err).NotTo(HaveOccurred())
-		ExcludeNodes(p, []string{"done1"})
+		ExcludeNodes(p, []string{excluded})
 
 		_, limited := OnlyNodesOf(p)
 		Expect(limited).To(BeFalse())
 		Expect(AnyNodes(p)).To(BeFalse())
 
 		OnlyNodes(p, []string{"cp2"})
-		OnlyNodes(p, []string{"cp3", "cp1", "cp3"})
+		OnlyNodes(p, []string{third, "cp1", third})
 		hostnames, limited := OnlyNodesOf(p)
 		Expect(limited).To(BeTrue())
-		Expect(hostnames).To(Equal([]string{"cp1", "cp3"}))
+		Expect(hostnames).To(Equal([]string{"cp1", third}))
 		Expect(p.Spec.NodeSelector.MatchExpressions).To(HaveLen(3))
 
 		Expect(AnyNodes(p)).To(BeTrue())

@@ -18,3 +18,4 @@ package reconcilers
 
 // TakesEveryWorker exposes takesEveryWorker to the tests of the package.
 var TakesEveryWorker = takesEveryWorker
+var PlanReasonJobFailed = planReasonJobFailed

@@ -46,6 +46,11 @@ var _ = Describe("OSReconciler, pull of the OS image in advance on the control p
 		cpLabel      = "node-role.kubernetes.io/control-plane"
 		workersStart = "lifecycle.suse.com/prepull-workers-started-at"
 		prePullLimit = 15 * time.Minute
+		nodeC1       = "cp1"
+		nodeC2       = "cp2"
+		nodeC3       = "cp3"
+		nodeW1       = "worker1"
+		nodeW2       = "worker2"
 	)
 
 	var (
@@ -134,7 +139,7 @@ var _ = Describe("OSReconciler, pull of the OS image in advance on the control p
 
 	Context("3 control plane nodes and 1 worker (lab run L26)", func() {
 		BeforeEach(func() {
-			addNodes([]string{"cp1", "cp2", "cp3"}, []string{"worker1"})
+			addNodes([]string{nodeC1, nodeC2, nodeC3}, []string{nodeW1})
 		})
 
 		It("creates the pre-pull plan for the control plane nodes only", func() {
@@ -150,13 +155,13 @@ var _ = Describe("OSReconciler, pull of the OS image in advance on the control p
 		It("creates the control plane plan as soon as one control plane node has the image, kept to that node", func() {
 			reconcile()
 			resolve(nil)
-			pulled("cp2")
+			pulled(nodeC2)
 
 			status := reconcile()
 			Expect(order).To(Equal([]string{cpPlanName}))
 			hostnames, limited := plan.OnlyNodesOf(desired[cpPlanName])
 			Expect(limited).To(BeTrue())
-			Expect(hostnames).To(Equal([]string{"cp2"}))
+			Expect(hostnames).To(Equal([]string{nodeC2}))
 			Expect(status.Message).To(Equal(cpPlanName))
 
 			// The worker nodes do not pull yet: two control plane nodes still have to.
@@ -166,35 +171,35 @@ var _ = Describe("OSReconciler, pull of the OS image in advance on the control p
 		It("adds the control plane nodes to the plan as they get the image, and never takes one out", func() {
 			reconcile()
 			resolve(nil)
-			pulled("cp2")
+			pulled(nodeC2)
 			reconcile()
 			createAsSUC()
 
-			pulled("cp1")
+			pulled(nodeC1)
 			reconcile()
 			hostnames, limited := plan.OnlyNodesOf(getPlan(cpPlanName))
 			Expect(limited).To(BeTrue())
-			Expect(hostnames).To(Equal([]string{"cp1", "cp2"}))
+			Expect(hostnames).To(Equal([]string{nodeC1, nodeC2}))
 
 			// A label that goes away (it should not) does not take a node out of the plan.
 			node := &corev1.Node{}
-			Expect(fakeClient.Get(ctx, client.ObjectKey{Name: "cp1"}, node)).To(Succeed())
+			Expect(fakeClient.Get(ctx, client.ObjectKey{Name: nodeC1}, node)).To(Succeed())
 			delete(node.Labels, upgradeapi.LabelPlanName(prePullName))
 			Expect(fakeClient.Update(ctx, node)).To(Succeed())
 			reconcile()
 			hostnames, _ = plan.OnlyNodesOf(getPlan(cpPlanName))
-			Expect(hostnames).To(Equal([]string{"cp1", "cp2"}))
+			Expect(hostnames).To(Equal([]string{nodeC1, nodeC2}))
 		})
 
 		It("lets the plan take all of its nodes, and the worker nodes pull, once every control plane node has the image", func() {
 			reconcile()
 			resolve(nil)
-			pulled("cp2")
+			pulled(nodeC2)
 			reconcile()
 			createAsSUC()
 
 			now = now.Add(6 * time.Minute)
-			pulled("cp1", "cp3")
+			pulled(nodeC1, nodeC3)
 			reconcile()
 
 			_, limited := plan.OnlyNodesOf(getPlan(cpPlanName))
@@ -209,7 +214,7 @@ var _ = Describe("OSReconciler, pull of the OS image in advance on the control p
 		It("does not report a limited control plane plan as complete while nodes are left out", func() {
 			reconcile()
 			resolve(nil)
-			pulled("cp2")
+			pulled(nodeC2)
 			reconcile()
 			createAsSUC()
 
@@ -225,7 +230,7 @@ var _ = Describe("OSReconciler, pull of the OS image in advance on the control p
 		It("lets the plan take all of its nodes, and the worker nodes pull, when the wait is over", func() {
 			reconcile()
 			resolve(nil)
-			pulled("cp2")
+			pulled(nodeC2)
 			reconcile()
 			createAsSUC()
 
@@ -239,13 +244,13 @@ var _ = Describe("OSReconciler, pull of the OS image in advance on the control p
 		It("lets the plan take all of its nodes, and the worker nodes pull, when a pre-pull job failed", func() {
 			reconcile()
 			resolve(nil)
-			pulled("cp2")
+			pulled(nodeC2)
 			reconcile()
 			createAsSUC()
 
 			resolve(func(p *upgradecattlev1.Plan) {
 				p.Status.Conditions = append(p.Status.Conditions, genericcondition.GenericCondition{
-					Type: string(upgradecattlev1.PlanComplete), Status: corev1.ConditionFalse, Reason: "JobFailed",
+					Type: string(upgradecattlev1.PlanComplete), Status: corev1.ConditionFalse, Reason: reconcilers.PlanReasonJobFailed,
 				})
 			})
 			reconcile()
@@ -257,7 +262,7 @@ var _ = Describe("OSReconciler, pull of the OS image in advance on the control p
 		It("lets the plan take all of its nodes when the pre-pull plan was removed", func() {
 			reconcile()
 			resolve(nil)
-			pulled("cp2")
+			pulled(nodeC2)
 			reconcile()
 			createAsSUC()
 
@@ -273,7 +278,7 @@ var _ = Describe("OSReconciler, pull of the OS image in advance on the control p
 			cpPlan, err := plan.OSControlPlane(config.ReleaseNamespacedName.Name, config.OS.Image, config.OS.Version, config.ReleaseVersion, false)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(fakeClient.Create(ctx, cpPlan)).To(Succeed())
-			pulled("cp2")
+			pulled(nodeC2)
 
 			reconcile()
 			_, limited := plan.OnlyNodesOf(getPlan(cpPlanName))
@@ -296,7 +301,7 @@ var _ = Describe("OSReconciler, pull of the OS image in advance on the control p
 		It("waits for the worker to pull before the worker plan is created, after the control plane plan", func() {
 			reconcile()
 			resolve(nil)
-			pulled("cp1", "cp2", "cp3")
+			pulled(nodeC1, nodeC2, nodeC3)
 			reconcile()
 			createAsSUC()
 
@@ -304,9 +309,9 @@ var _ = Describe("OSReconciler, pull of the OS image in advance on the control p
 			status := reconcile()
 			Expect(order).To(Equal([]string{cpPlanName}))
 			Expect(status.Message).To(ContainSubstring("pulled in advance on the worker nodes before they are upgraded"))
-			Expect(status.Message).To(HaveSuffix("worker1"))
+			Expect(status.Message).To(HaveSuffix(nodeW1))
 
-			pulled("worker1")
+			pulled(nodeW1)
 			reconcile()
 			Expect(order).To(Equal([]string{cpPlanName, wkPlanName}))
 		})
@@ -314,13 +319,13 @@ var _ = Describe("OSReconciler, pull of the OS image in advance on the control p
 
 	Context("3 control plane nodes and 2 worker nodes, worker plan beside the control plane plan", func() {
 		BeforeEach(func() {
-			addNodes([]string{"cp1", "cp2", "cp3"}, []string{"worker1", "worker2"})
+			addNodes([]string{nodeC1, nodeC2, nodeC3}, []string{nodeW1, nodeW2})
 		})
 
 		It("holds the worker plan, not the control plane plan, until the worker nodes have pulled", func() {
 			reconcile()
 			resolve(nil)
-			pulled("cp1")
+			pulled(nodeC1)
 
 			// The worker nodes have not had their turn: the worker plan waits, the control plane plan runs.
 			status := reconcile()
@@ -329,18 +334,18 @@ var _ = Describe("OSReconciler, pull of the OS image in advance on the control p
 			createAsSUC()
 
 			now = now.Add(7 * time.Minute)
-			pulled("cp2", "cp3")
+			pulled(nodeC2, nodeC3)
 			status = reconcile()
 			Expect(order).To(Equal([]string{cpPlanName}))
 			Expect(status.Message).To(ContainSubstring("(at most 15m0s more): worker1, worker2"))
 
-			pulled("worker1")
+			pulled(nodeW1)
 			now = now.Add(5 * time.Minute)
 			status = reconcile()
 			Expect(order).To(Equal([]string{cpPlanName}))
 			Expect(status.Message).To(ContainSubstring("(at most 10m0s more): worker2"))
 
-			pulled("worker2")
+			pulled(nodeW2)
 			reconcile()
 			Expect(order).To(Equal([]string{cpPlanName, wkPlanName}))
 		})
@@ -348,7 +353,7 @@ var _ = Describe("OSReconciler, pull of the OS image in advance on the control p
 		It("creates the worker plan when its wait, counted from the widening of the pre-pull, is over", func() {
 			reconcile()
 			resolve(nil)
-			pulled("cp1", "cp2", "cp3")
+			pulled(nodeC1, nodeC2, nodeC3)
 			now = now.Add(10 * time.Minute)
 			reconcile()
 			createAsSUC()
@@ -367,16 +372,16 @@ var _ = Describe("OSReconciler, pull of the OS image in advance on the control p
 
 	Context("1 control plane node and no worker", func() {
 		BeforeEach(func() {
-			addNodes([]string{"cp1"}, nil)
+			addNodes([]string{nodeC1}, nil)
 		})
 
 		It("holds the plan until the node has the image, then creates it without a limit", func() {
 			status := reconcile()
 			Expect(order).To(BeEmpty())
-			Expect(status.Message).To(HaveSuffix("cp1"))
+			Expect(status.Message).To(HaveSuffix(nodeC1))
 
 			resolve(nil)
-			pulled("cp1")
+			pulled(nodeC1)
 			reconcile()
 			Expect(order).To(Equal([]string{cpPlanName}))
 			_, limited := plan.OnlyNodesOf(desired[cpPlanName])
@@ -386,9 +391,9 @@ var _ = Describe("OSReconciler, pull of the OS image in advance on the control p
 
 	Context("control plane nodes that carry the worker role too", func() {
 		BeforeEach(func() {
-			for _, name := range []string{"cp1", "cp2"} {
+			for _, name := range []string{nodeC1, nodeC2} {
 				node := testutil.NewTestNode(name, true, withHostname)
-				node.Labels["node-role.kubernetes.io/worker"] = "true"
+				node.Labels["node-role.kubernetes.io/worker"] = labelTrue
 				Expect(fakeClient.Create(ctx, node)).To(Succeed())
 			}
 		})
@@ -396,11 +401,11 @@ var _ = Describe("OSReconciler, pull of the OS image in advance on the control p
 		It("pulls on them first and creates no worker plan", func() {
 			reconcile()
 			resolve(nil)
-			pulled("cp1")
+			pulled(nodeC1)
 			reconcile()
 			Expect(order).To(Equal([]string{cpPlanName}))
 			hostnames, _ := plan.OnlyNodesOf(desired[cpPlanName])
-			Expect(hostnames).To(Equal([]string{"cp1"}))
+			Expect(hostnames).To(Equal([]string{nodeC1}))
 		})
 	})
 })

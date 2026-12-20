@@ -57,7 +57,15 @@ var _ = Describe("OSReconciler, control plane plan and the pull of the OS image 
 		config      *upgrade.Config
 		order       []string
 		now         time.Time
+		desiredCP   *upgradecattlev1.Plan
 	)
+
+	limitOf := func(p *upgradecattlev1.Plan) []string {
+		Expect(p).NotTo(BeNil())
+		hostnames, limited := plan.OnlyNodesOf(p)
+		Expect(limited).To(BeTrue())
+		return hostnames
+	}
 
 	withHostname := func(node *corev1.Node) {
 		node.Labels[hostnameKey] = node.Name
@@ -99,8 +107,12 @@ var _ = Describe("OSReconciler, control plane plan and the pull of the OS image 
 		}
 		Expect(fakeClient.Create(ctx, testutil.NewTestNode("worker1", false, withHostname))).To(Succeed())
 
+		desiredCP = nil
 		mockPlanRec.ReconcileFn = func(_ context.Context, desired *upgradecattlev1.Plan) (*reconcilers.PlanResult, error) {
 			order = append(order, desired.Name)
+			if desired.Name == cpPlanName {
+				desiredCP = desired.DeepCopy()
+			}
 			return &reconcilers.PlanResult{Status: &upgrade.PhaseStatus{State: lifecyclev1alpha1.UpgradeInProgress, Message: desired.Name}}, nil
 		}
 	})
@@ -121,7 +133,9 @@ var _ = Describe("OSReconciler, control plane plan and the pull of the OS image 
 		Expect(status.Message).NotTo(ContainSubstring("worker1"))
 	})
 
-	It("keeps holding while one control plane node has not pulled, or carries the hash of another version of the plan", func() {
+	// Since 0.3.1-e3p.20 the plan is no longer held until every control plane node has the image: it is created, kept
+	// to the nodes that have it. A node with the hash of another version of the pre-pull plan still does not count.
+	It("keeps a control plane node that has not pulled, or carries the hash of another version of the plan, out of the plan", func() {
 		_, err := reconciler.Reconcile(ctx, config)
 		Expect(err).NotTo(HaveOccurred())
 		resolve(nil)
@@ -130,10 +144,10 @@ var _ = Describe("OSReconciler, control plane plan and the pull of the OS image 
 		pulled(thirdCP, "hash-of-an-older-plan")
 
 		now = now.Add(5 * time.Minute)
-		status, err := reconciler.Reconcile(ctx, config)
+		_, err = reconciler.Reconcile(ctx, config)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(order).To(BeEmpty())
-		Expect(status.Message).To(HaveSuffix("(at most 15m0s more): cp3"))
+		Expect(order).To(Equal([]string{cpPlanName}))
+		Expect(limitOf(desiredCP)).To(Equal([]string{firstCP, secondCP}))
 	})
 
 	It("holds while the system-upgrade-controller has not resolved the pre-pull plan yet", func() {
@@ -188,15 +202,19 @@ var _ = Describe("OSReconciler, control plane plan and the pull of the OS image 
 		resolve(nil)
 		pulled(firstCP, prePullHash)
 
+		// Since 0.3.1-e3p.20 the plan is created before the wait is over, kept to the node that has the image.
 		now = now.Add(prePullLimit - time.Second)
 		_, err = reconciler.Reconcile(ctx, config)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(order).To(BeEmpty())
+		Expect(order).To(ContainElement(cpPlanName))
+		Expect(limitOf(desiredCP)).To(Equal([]string{firstCP}))
 
 		now = now.Add(time.Second)
 		_, err = reconciler.Reconcile(ctx, config)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(order).To(ContainElement(cpPlanName))
+		_, limited := plan.OnlyNodesOf(desiredCP)
+		Expect(limited).To(BeFalse())
 	})
 
 	It("creates the plans when a job of the pre-pull plan has failed", func() {

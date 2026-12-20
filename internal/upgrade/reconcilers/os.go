@@ -67,9 +67,11 @@ type OSReconciler struct {
 	// default of the plan (plan.OSPrePull). The pulls are not free: in the lab four nodes that unpacked the image at once
 	// on shared storage slowed etcd on every node and coincided with losses of the Rancher agent's tunnel (R3FIX).
 	PrePullConcurrency int64
-	// PrePullWait is how long the control plane plan is held back, at most, so that the control plane nodes have the
-	// OS image before the first of them is upgraded (see holdForPrePull). Zero does not hold the plan back: the first
-	// node then pulls the image in its own prepare step, as before.
+	// PrePullWait is how long, at most, the control plane plan is held back and then kept to the control plane nodes
+	// that have the OS image, so that no control plane node pulls it in its prepare step (see prePullScope); and how
+	// long the worker plan waits for the pull on the worker nodes (holdWorkerForPrePull). It also makes the pre-pull
+	// plan pull on the control plane nodes first. Zero does none of this: the pre-pull plan pulls on every node in its
+	// own order and the first node may pull the image in its own prepare step, as before 0.3.1-e3p.18.
 	PrePullWait time.Duration
 	// Spread moves a replica of the Deployments it is given off a node that runs all of their ready replicas, and
 	// holds the first plan back for a while until it has (see Spreader). Nil: nothing is moved or held.
@@ -399,21 +401,47 @@ func (r *OSReconciler) Reconcile(ctx context.Context, config *upgrade.Config) (*
 		return nil, err
 	}
 
-	// The first plan (the control plane plan) is created once its nodes have the OS image, or the wait is over.
-	hold, err := r.holdForPrePull(ctx, config, plans[0], nodes)
+	// The first plan (the control plane plan) is created once one of its nodes has the OS image, and takes only the
+	// nodes that have it until all have it, or the wait is over.
+	scope, err := r.prePullScope(ctx, config, plans[0], nodes)
 	if err != nil {
 		return nil, err
 	}
-	if hold != nil {
-		return hold, nil
+	if scope.hold != nil {
+		return scope.hold, nil
+	}
+	if scope.limitTo == nil {
+		// The control plane nodes are done with the pre-pull (or it is not waited for): the worker nodes pull now.
+		if err := r.prePullAllNodes(ctx, config); err != nil {
+			return nil, err
+		}
 	}
 	if spreadHold != nil {
 		return spreadHold, nil
+	}
+	if err := r.applyScope(ctx, plans[0], scope.limitTo); err != nil {
+		return nil, err
 	}
 
 	// reconcile each plan in the prepared list.
 	var pending *upgrade.PhaseStatus
 	for i, p := range plans {
+		// A worker plan is created once its nodes have the OS image, or the wait is over: a worker node that pulled the
+		// image in its prepare step while the pre-pull plan pulls on two other nodes would make three pulls at once.
+		if i > 0 {
+			hold, err := r.holdWorkerForPrePull(ctx, config, p, nodes)
+			if err != nil {
+				return nil, err
+			}
+			if hold != nil {
+				if !concurrent {
+					return hold, nil
+				}
+				pending = combinePlanStatus(pending, hold)
+				continue
+			}
+		}
+
 		// One pass: a worker node takes the Kubernetes version of the release with its reboot, which it may only do
 		// when the control plane is on that version and serves. A completed control plane plan says that the jobs
 		// have ended, not that every control plane node is back, so the worker plan is not created before they are.
@@ -432,6 +460,11 @@ func (r *OSReconciler) Reconcile(ctx context.Context, config *upgrade.Config) (*
 		result, err := r.sucReconciler.Reconcile(ctx, p)
 		if err != nil {
 			return nil, fmt.Errorf("reconciling OS upgrade plan %q: %w", p.Name, err)
+		}
+
+		if i == 0 && scope.limitTo != nil && result.Status.State == lifecyclev1alpha1.PlanComplete {
+			// The plan has upgraded the nodes it was limited to; the others are not pulled yet. It is not complete.
+			result.Status = scope.waiting
 		}
 
 		if result.Status.State != lifecyclev1alpha1.PlanComplete {
@@ -579,8 +612,23 @@ func (r *OSReconciler) holdWorkerPlan(ctx context.Context, wkPlan *upgradecattle
 	}, nil
 }
 
-// holdForPrePull returns the status to report instead of creating the given first OS plan (the control plane plan),
-// or nil when the plan exists already or may be created.
+// prePullWorkersStartedAnnotation holds the time at which the pre-pull plan was widened from the control plane nodes to
+// every node (prePullAllNodes). The wait of the worker plan is counted from it.
+const prePullWorkersStartedAnnotation = "lifecycle.suse.com/prepull-workers-started-at"
+
+// firstPlanScope says how the first OS plan (the control plane plan) is reconciled with regard to the pre-pull.
+type firstPlanScope struct {
+	// hold is the status to report instead of creating the plan; nil when the plan may be created.
+	hold *upgrade.PhaseStatus
+	// limitTo names, by hostname, the only nodes the plan may take: the control plane nodes that have the OS image.
+	// Nil: the plan takes all of its nodes.
+	limitTo []string
+	// waiting is reported instead of "complete" while the plan is limited and has upgraded the nodes it may take.
+	waiting *upgrade.PhaseStatus
+}
+
+// prePullScope decides whether the first OS plan (the control plane plan) is held back, limited to some nodes, or
+// reconciled as it is.
 //
 // The system-upgrade-controller takes the nodes of a plan in an order of its own: a hash of the node, the plan and
 // its version. The pre-pull plan and the control plane plan are different plans, so the node that is upgraded first
@@ -588,29 +636,218 @@ func (r *OSReconciler) holdWorkerPlan(ctx context.Context, wkPlan *upgradecattle
 // its prepare step pulling the OS image itself, while the pre-pull plan pulled it on two other nodes: three pulls
 // from the registry at once, where the pre-pull concurrency was meant to allow two.
 //
-// The order of the control plane plan is not known before it exists (the hash includes its UID), so the plan waits
-// for every control plane node it would upgrade, not only for the first. With the order of L23 that costs about as
-// long as the first node spent pulling; with a luckier order it can cost one round of pulls more. PrePullWait bounds it.
+// 0.3.1-e3p.18 held the plan until every control plane node had the image, because the order of the plan is not known
+// before it exists. In lab run L26 (3 + 1 nodes, two pulls at a time) that took 776 s: two pulls one after the other.
+// Now the pre-pull plan takes the control plane nodes first (ensurePrePull), and the control plane plan is created as
+// soon as one of them has the image, limited to the control plane nodes that have it. The limit grows as the pre-pull
+// goes on (applyScope); whichever node the system-upgrade-controller takes first has the image. The upgrade of a node
+// takes longer than a pull, so the limit is normally gone before the plan runs out of nodes; if not, the plan waits.
 //
-// So the plan is created once the pre-pull plan has finished on every node that the plan would upgrade (the system-
-// upgrade-controller labels a node with the hash of a plan when its job there succeeded). It is created anyway when:
+// The plan is held while no control plane node has the image. The limit is dropped (the plan takes all of its nodes)
+// when:
+//   - every ready control plane node that the plan would upgrade has the image (the system-upgrade-controller labels a
+//     node with the hash of a plan when its job there succeeded);
 //   - PrePullWait is zero, or PrePullWait has passed since the pre-pull plan was created;
 //   - there is no pre-pull plan (someone removed it), or it does not say when it was created;
 //   - a job of the pre-pull plan has failed: the prepare step of the upgrade job pulls the image, as without a pre-pull.
 //
-// A node that is not ready is not waited for: it can not pull, and the plan deals with it as before.
-func (r *OSReconciler) holdForPrePull(ctx context.Context, config *upgrade.Config, first *upgradecattlev1.Plan, nodes []corev1.Node) (*upgrade.PhaseStatus, error) {
-	if r.PrePullWait <= 0 || first == nil {
+// A node that is not ready is not waited for: it can not pull, and the plan deals with it once the limit is dropped.
+// A plan that exists without a limit (created so, or by an older Lifecycle Manager) is never limited afterwards.
+func (r *OSReconciler) prePullScope(ctx context.Context, config *upgrade.Config, first *upgradecattlev1.Plan, nodes []corev1.Node) (firstPlanScope, error) {
+	none := firstPlanScope{}
+	if first == nil {
+		return none, nil
+	}
+
+	existing := &upgradecattlev1.Plan{}
+	err := r.Get(ctx, client.ObjectKeyFromObject(first), existing)
+	exists := err == nil
+	if err != nil && !apierrors.IsNotFound(err) {
+		return none, fmt.Errorf("retrieving plan %q: %w", first.Name, err)
+	}
+	if exists {
+		if _, limited := plan.OnlyNodesOf(existing); !limited {
+			// SUC applies a plan that exists: there is nothing left to hold back or limit.
+			return none, nil
+		}
+	}
+
+	if r.PrePullWait <= 0 {
+		return none, nil
+	}
+
+	prePull := &upgradecattlev1.Plan{}
+	err = r.Get(ctx, client.ObjectKey{Namespace: plan.Namespace, Name: plan.OSPrePullName(config.OS.Version)}, prePull)
+	if apierrors.IsNotFound(err) {
+		return none, nil
+	}
+	if err != nil {
+		return none, fmt.Errorf("retrieving pre-pull plan: %w", err)
+	}
+
+	started := prePullStarted(prePull)
+	if started.IsZero() || prePullJobFailed(prePull) {
+		return none, nil
+	}
+	left := r.PrePullWait - r.now().Sub(started)
+	if left <= 0 {
+		log.FromContext(ctx).Info("The OS image has not been pulled in advance on every control plane node in time; upgrading anyway",
+			"plan", first.Name, "waited", r.PrePullWait.String())
+		return none, nil
+	}
+
+	have, missing, err := prePullState(prePull, first, nodes)
+	if err != nil {
+		return none, err
+	}
+	if len(missing) == 0 {
+		return none, nil
+	}
+
+	message := func(text string) *upgrade.PhaseStatus {
+		return &upgrade.PhaseStatus{
+			State:   lifecyclev1alpha1.UpgradeInProgress,
+			Message: fmt.Sprintf("%s (at most %s more): %s", text, left.Round(time.Second), strings.Join(missing, ", ")),
+		}
+	}
+
+	if len(have) == 0 {
+		return firstPlanScope{hold: message("Waiting for the OS image to be pulled in advance on the control plane nodes before the first is upgraded")}, nil
+	}
+
+	return firstPlanScope{
+		limitTo: have,
+		waiting: message("Control plane nodes that had the OS image upgraded, waiting for it to be pulled in advance on the others before they are upgraded"),
+	}, nil
+}
+
+// prePullState returns, by hostname and sorted, the ready nodes of the given upgrade plan that the pre-pull plan has
+// pulled the OS image on, and those it has not (by node name). A node the pre-pull plan does not select at all, also
+// once it is widened to every node, is in neither list.
+func prePullState(prePull, upgradePlan *upgradecattlev1.Plan, nodes []corev1.Node) (have, missing []string, err error) {
+	planNodes, err := metav1.LabelSelectorAsSelector(upgradePlan.Spec.NodeSelector)
+	if err != nil {
+		return nil, nil, fmt.Errorf("parsing node selector of plan %q: %w", upgradePlan.Name, err)
+	}
+	widened := prePull.DeepCopy()
+	plan.AllNodes(widened)
+	prePullNodes, err := metav1.LabelSelectorAsSelector(widened.Spec.NodeSelector)
+	if err != nil {
+		return nil, nil, fmt.Errorf("parsing node selector of plan %q: %w", prePull.Name, err)
+	}
+
+	for i := range nodes {
+		node := &nodes[i]
+		nodeLabels := labels.Set(node.Labels)
+		if !planNodes.Matches(nodeLabels) || !prePullNodes.Matches(nodeLabels) || !isNodeReady(node) {
+			continue
+		}
+		if prePull.Status.LatestHash == "" || node.Labels[upgradeapi.LabelPlanName(prePull.Name)] != prePull.Status.LatestHash {
+			missing = append(missing, node.Name)
+		} else {
+			have = append(have, cmp.Or(node.Labels[corev1.LabelHostname], node.Name))
+		}
+	}
+	slices.Sort(have)
+	slices.Sort(missing)
+
+	return have, missing, nil
+}
+
+// applyScope puts the limit of prePullScope on the first OS plan: on the desired plan when it does not exist yet, on
+// the plan in the cluster when it does. The limit only grows (a node that had the image is not taken out again), and
+// a plan without a limit never gets one.
+func (r *OSReconciler) applyScope(ctx context.Context, first *upgradecattlev1.Plan, limitTo []string) error {
+	if first == nil {
+		return nil
+	}
+
+	existing := &upgradecattlev1.Plan{}
+	err := r.Get(ctx, client.ObjectKeyFromObject(first), existing)
+	if apierrors.IsNotFound(err) {
+		if limitTo != nil {
+			plan.OnlyNodes(first, limitTo)
+		}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("retrieving plan %q: %w", first.Name, err)
+	}
+
+	current, limited := plan.OnlyNodesOf(existing)
+	if !limited {
+		return nil
+	}
+	original := existing.DeepCopy()
+
+	if limitTo == nil {
+		plan.AnyNodes(existing)
+	} else {
+		grown := slices.Concat(current, limitTo)
+		slices.Sort(grown)
+		grown = slices.Compact(grown)
+		if len(grown) == len(current) {
+			return nil
+		}
+		plan.OnlyNodes(existing, grown)
+	}
+
+	// A merge patch, so that the status the system-upgrade-controller writes is not sent back.
+	if err := r.Patch(ctx, existing, client.MergeFrom(original)); err != nil {
+		return fmt.Errorf("updating the nodes of plan %q: %w", first.Name, err)
+	}
+	if limitTo == nil {
+		log.FromContext(ctx).Info("The control plane plan takes all of its nodes now", "plan", first.Name)
+	} else {
+		log.FromContext(ctx).Info("The control plane plan takes more nodes, they have the OS image now", "plan", first.Name, "nodes", strings.Join(limitTo, ", "))
+	}
+
+	return nil
+}
+
+// prePullAllNodes widens the pre-pull plan from the control plane nodes to every node, once the control plane nodes
+// are done with it (or are not waited for any more), and notes the time: the wait of the worker plan counts from it.
+func (r *OSReconciler) prePullAllNodes(ctx context.Context, config *upgrade.Config) error {
+	prePull := &upgradecattlev1.Plan{}
+	err := r.Get(ctx, client.ObjectKey{Namespace: plan.Namespace, Name: plan.OSPrePullName(config.OS.Version)}, prePull)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("retrieving pre-pull plan: %w", err)
+	}
+
+	original := prePull.DeepCopy()
+	if !plan.AllNodes(prePull) {
+		return nil
+	}
+	metav1.SetMetaDataAnnotation(&prePull.ObjectMeta, prePullWorkersStartedAnnotation, r.now().UTC().Format(time.RFC3339))
+	if err := r.Patch(ctx, prePull, client.MergeFrom(original)); err != nil {
+		return fmt.Errorf("updating the nodes of plan %q: %w", prePull.Name, err)
+	}
+	log.FromContext(ctx).Info("Pulling the OS image in advance on the other nodes too", "plan", prePull.Name)
+
+	return nil
+}
+
+// holdWorkerForPrePull returns the status to report instead of creating the given worker plan, or nil when the plan
+// exists already or may be created: the pre-pull plan has finished on its ready nodes, or there is no pre-pull to wait
+// for (see prePullScope for when), or PrePullWait has passed since the pre-pull plan was widened to the worker nodes.
+//
+// A worker plan that runs beside the control plane plan would otherwise start as soon as the control plane plan does,
+// while the pre-pull plan still pulls on control plane nodes: its first node would pull the image in its prepare step,
+// one pull more than the pre-pull concurrency.
+func (r *OSReconciler) holdWorkerForPrePull(ctx context.Context, config *upgrade.Config, wkPlan *upgradecattlev1.Plan, nodes []corev1.Node) (*upgrade.PhaseStatus, error) {
+	if r.PrePullWait <= 0 {
 		return nil, nil
 	}
 
-	err := r.Get(ctx, client.ObjectKeyFromObject(first), &upgradecattlev1.Plan{})
+	err := r.Get(ctx, client.ObjectKeyFromObject(wkPlan), &upgradecattlev1.Plan{})
 	if err == nil {
-		// SUC applies a plan that exists: there is nothing left to hold back.
 		return nil, nil
 	}
 	if !apierrors.IsNotFound(err) {
-		return nil, fmt.Errorf("retrieving plan %q: %w", first.Name, err)
+		return nil, fmt.Errorf("retrieving worker plan %q: %w", wkPlan.Name, err)
 	}
 
 	prePull := &upgradecattlev1.Plan{}
@@ -621,47 +858,43 @@ func (r *OSReconciler) holdForPrePull(ctx context.Context, config *upgrade.Confi
 	if err != nil {
 		return nil, fmt.Errorf("retrieving pre-pull plan: %w", err)
 	}
-
-	started := prePullStarted(prePull)
-	if started.IsZero() || prePullJobFailed(prePull) {
-		return nil, nil
-	}
-	left := r.PrePullWait - r.now().Sub(started)
-	if left <= 0 {
-		log.FromContext(ctx).Info("The OS image has not been pulled in advance on every control plane node in time; upgrading anyway",
-			"plan", first.Name, "waited", r.PrePullWait.String())
+	if prePullStarted(prePull).IsZero() || prePullJobFailed(prePull) {
 		return nil, nil
 	}
 
-	firstNodes, err := metav1.LabelSelectorAsSelector(first.Spec.NodeSelector)
+	_, missing, err := prePullState(prePull, wkPlan, nodes)
 	if err != nil {
-		return nil, fmt.Errorf("parsing node selector of plan %q: %w", first.Name, err)
+		return nil, err
 	}
-	prePullNodes, err := metav1.LabelSelectorAsSelector(prePull.Spec.NodeSelector)
-	if err != nil {
-		return nil, fmt.Errorf("parsing node selector of plan %q: %w", prePull.Name, err)
-	}
-
-	var missing []string
-	for i := range nodes {
-		node := &nodes[i]
-		nodeLabels := labels.Set(node.Labels)
-		if !firstNodes.Matches(nodeLabels) || !prePullNodes.Matches(nodeLabels) || !isNodeReady(node) {
-			continue
-		}
-		if prePull.Status.LatestHash == "" || node.Labels[upgradeapi.LabelPlanName(prePull.Name)] != prePull.Status.LatestHash {
-			missing = append(missing, node.Name)
-		}
-	}
-
 	if len(missing) == 0 {
 		return nil, nil
 	}
-	slices.Sort(missing)
+
+	if plan.IsControlPlaneFirst(prePull) {
+		// The worker nodes have not had their turn yet; the wait of the control plane plan bounds this.
+		return &upgrade.PhaseStatus{
+			State: lifecyclev1alpha1.UpgradeInProgress,
+			Message: fmt.Sprintf("Waiting for the OS image to be pulled in advance on the worker nodes, after the control plane nodes: %s",
+				strings.Join(missing, ", ")),
+		}, nil
+	}
+
+	started := prePullStarted(prePull)
+	if value := prePull.Annotations[prePullWorkersStartedAnnotation]; value != "" {
+		if t, err := time.Parse(time.RFC3339, value); err == nil {
+			started = t
+		}
+	}
+	left := r.PrePullWait - r.now().Sub(started)
+	if left <= 0 {
+		log.FromContext(ctx).Info("The OS image has not been pulled in advance on every worker node in time; upgrading anyway",
+			"plan", wkPlan.Name, "waited", r.PrePullWait.String())
+		return nil, nil
+	}
 
 	return &upgrade.PhaseStatus{
 		State: lifecyclev1alpha1.UpgradeInProgress,
-		Message: fmt.Sprintf("Waiting for the OS image to be pulled in advance on the control plane nodes before the first is upgraded (at most %s more): %s",
+		Message: fmt.Sprintf("Waiting for the OS image to be pulled in advance on the worker nodes before they are upgraded (at most %s more): %s",
 			left.Round(time.Second), strings.Join(missing, ", ")),
 	}, nil
 }
@@ -691,7 +924,7 @@ func prePullJobFailed(p *upgradecattlev1.Plan) bool {
 //
 // The Plan is created together with the first upgrade Plan and not again once the upgrade Plans exist, so that
 // a Plan that someone removed stays removed. The control plane plan waits for it for a limited time
-// (holdForPrePull); a node on which the pull in advance did not work pulls the image in the prepare step of its
+// (prePullScope); a node on which the pull in advance did not work pulls the image in the prepare step of its
 // upgrade job, as it would without this Plan.
 func (r *OSReconciler) ensurePrePull(ctx context.Context, config *upgrade.Config, exclude []string) error {
 	osConfig := config.OS
@@ -722,7 +955,12 @@ func (r *OSReconciler) ensurePrePull(ctx context.Context, config *upgrade.Config
 	}
 	// A node that runs the image of the release has no use for it.
 	plan.ExcludeNodes(prePull, exclude)
-	// The wait of the control plane plan for this plan is counted from here (holdForPrePull).
+	if r.PrePullWait > 0 {
+		// The control plane nodes pull first, so that the control plane plan can start early; the worker nodes are
+		// added once the control plane nodes are done, or are not waited for any more (prePullAllNodes).
+		plan.ControlPlaneFirst(prePull)
+	}
+	// The wait of the control plane plan for this plan is counted from here (prePullScope).
 	metav1.SetMetaDataAnnotation(&prePull.ObjectMeta, prePullStartedAnnotation, r.now().UTC().Format(time.RFC3339))
 	if err := r.Create(ctx, prePull); err != nil && !apierrors.IsAlreadyExists(err) {
 		return fmt.Errorf("creating plan %q: %w", prePull.Name, err)

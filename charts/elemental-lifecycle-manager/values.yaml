@@ -127,6 +127,11 @@ preflight:
 # 11.5 min, beside two pre-pulls). A Go duration such as 10m; "0" does not wait; empty (null) keeps the controller's
 # default of 15m.
 # CARRIED BUILD (0.3.1-e3p.18, R3FIX3): new.
+# CARRIED BUILD (0.3.1-e3p.20, R3FIX5): while the wait is on, the pre-pull plan pulls on the control plane nodes first
+# and on the worker nodes once those are done (or the wait is over). The control plane plan no longer waits for every
+# control plane node: it starts as soon as one has the image and takes only the nodes that have it, until all have it
+# or the wait is over. The worker plan waits for the pull on its nodes, at most "wait" counted from when the worker
+# nodes could start pulling. Lab run L26 held the control plane plan for 776 s under 0.3.1-e3p.18.
 prePull:
   concurrency: 2
   wait: null

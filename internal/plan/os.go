@@ -152,6 +152,79 @@ func ExcludeNodes(p *upgradecattlev1.Plan, hostnames []string) {
 	})
 }
 
+// ControlPlaneFirst narrows the node selector of the pre-pull plan to the control plane nodes. The plan is widened to
+// every node again by AllNodes. The system-upgrade-controller does not include the node selector in the hash of a
+// plan, so a node that has pulled the image keeps counting as done when the selector changes.
+func ControlPlaneFirst(p *upgradecattlev1.Plan) {
+	if p.Spec.NodeSelector == nil || IsControlPlaneFirst(p) {
+		return
+	}
+	p.Spec.NodeSelector.MatchExpressions = append(p.Spec.NodeSelector.MatchExpressions, metav1.LabelSelectorRequirement{
+		Key:      ControlPlaneLabel,
+		Operator: metav1.LabelSelectorOpExists,
+	})
+}
+
+// IsControlPlaneFirst reports whether ControlPlaneFirst narrowed the node selector of the pre-pull plan.
+func IsControlPlaneFirst(p *upgradecattlev1.Plan) bool {
+	if p.Spec.NodeSelector == nil {
+		return false
+	}
+	return slices.ContainsFunc(p.Spec.NodeSelector.MatchExpressions, isControlPlaneOnly)
+}
+
+// AllNodes undoes ControlPlaneFirst. It reports whether the selector changed.
+func AllNodes(p *upgradecattlev1.Plan) bool {
+	if !IsControlPlaneFirst(p) {
+		return false
+	}
+	p.Spec.NodeSelector.MatchExpressions = slices.DeleteFunc(p.Spec.NodeSelector.MatchExpressions, isControlPlaneOnly)
+	return true
+}
+
+func isControlPlaneOnly(r metav1.LabelSelectorRequirement) bool {
+	return r.Key == ControlPlaneLabel && r.Operator == metav1.LabelSelectorOpExists
+}
+
+// OnlyNodes limits an upgrade plan to the nodes with the given hostnames (on top of its selector), replacing an earlier
+// limit. It is how the control plane plan is kept to the nodes that have the OS image already.
+func OnlyNodes(p *upgradecattlev1.Plan, hostnames []string) {
+	if p.Spec.NodeSelector == nil {
+		return
+	}
+	values := slices.Clone(hostnames)
+	slices.Sort(values)
+	values = slices.Compact(values)
+	p.Spec.NodeSelector.MatchExpressions = append(slices.DeleteFunc(p.Spec.NodeSelector.MatchExpressions, isOnlyNodes),
+		metav1.LabelSelectorRequirement{Key: hostnameLabel, Operator: metav1.LabelSelectorOpIn, Values: values})
+}
+
+// OnlyNodesOf returns the hostnames OnlyNodes limited the plan to, and whether it is limited at all.
+func OnlyNodesOf(p *upgradecattlev1.Plan) ([]string, bool) {
+	if p.Spec.NodeSelector == nil {
+		return nil, false
+	}
+	for _, r := range p.Spec.NodeSelector.MatchExpressions {
+		if isOnlyNodes(r) {
+			return slices.Clone(r.Values), true
+		}
+	}
+	return nil, false
+}
+
+// AnyNodes removes the limit of OnlyNodes. It reports whether the selector changed.
+func AnyNodes(p *upgradecattlev1.Plan) bool {
+	if _, limited := OnlyNodesOf(p); !limited {
+		return false
+	}
+	p.Spec.NodeSelector.MatchExpressions = slices.DeleteFunc(p.Spec.NodeSelector.MatchExpressions, isOnlyNodes)
+	return true
+}
+
+func isOnlyNodes(r metav1.LabelSelectorRequirement) bool {
+	return r.Key == hostnameLabel && r.Operator == metav1.LabelSelectorOpIn
+}
+
 // OSPrePullName returns the name of the plan that pulls the OS image of the given version in advance.
 func OSPrePullName(osVersion string) string {
 	return osPrePullName(osVersion)
@@ -181,6 +254,7 @@ func osPrePullName(version string) string {
 // The upgrade plans pull the image in the prepare step of each node, when it is the turn of that node. As nodes
 // are upgraded one after the other, the pulls add up in the duration of the upgrade. This plan neither cordons nor
 // drains a node and runs on several nodes at once, so that the image is already present on a node when its turn comes.
+// The Lifecycle Manager may let it pull on the control plane nodes first (ControlPlaneFirst, AllNodes).
 // It is an optimisation only: the control plane plan waits for it for a limited time (OSReconciler.PrePullWait), and
 // the upgrade plans still pull the image themselves if needed.
 //

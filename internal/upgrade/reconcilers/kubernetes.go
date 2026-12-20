@@ -79,6 +79,10 @@ type KubernetesReconciler struct {
 	// a machine that joins later on that version is not cordoned and drained to find that out; one that joins on
 	// an older version gets plans again at the next reconcile, which leave out the nodes that are done.
 	RemovePlansWhenDone bool
+
+	// Spread moves a replica of the Deployments it is given off a node that runs all of their ready replicas, and
+	// holds the first plan back for a while until it has (see Spreader). Nil: nothing is moved or held.
+	Spread *Spreader
 }
 
 func NewKubernetesReconciler(
@@ -143,6 +147,17 @@ func (r *KubernetesReconciler) Reconcile(ctx context.Context, config *upgrade.Co
 				State:   lifecyclev1alpha1.UpgradeInProgress,
 				Message: fmt.Sprintf("All nodes already run Kubernetes %s, waiting for them to be ready and schedulable", k8sConfig.Version),
 			}, nil
+		}
+	}
+
+	// Replicas that should not all stop with one node are moved apart before the first node is visited.
+	if len(plans) > 0 {
+		hold, err := r.Spread.HoldFirstPlan(ctx, plans[0])
+		if err != nil {
+			return nil, err
+		}
+		if hold != nil {
+			return hold, nil
 		}
 	}
 

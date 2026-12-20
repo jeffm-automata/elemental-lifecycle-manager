@@ -131,6 +131,23 @@ prePull:
   concurrency: 2
   wait: null
 
+# Deployments whose ready replicas should not all run on the node that is upgraded. While the OS or Kubernetes phase
+# runs, the controller evicts the newest ready pod of such a Deployment when all its ready pods (two or more) run on
+# one node and another node could take one; the replacement then starts elsewhere. A Deployment that does not exist is
+# left alone, so the default does nothing on a cluster without Rancher. Deployments labelled
+# lifecycle.suse.com/spread-replicas=true are handled as well.
+#
+# deployments: comma separated namespace/name; empty (null) keeps the controller's default
+# "cattle-system/cattle-cluster-agent"; "none" switches the feature off.
+# wait: how long the first upgrade plan of a phase waits, at most, for a move; a Go duration; "0" moves without
+# waiting; empty (null) keeps the controller's default of 3m.
+#
+# CARRIED BUILD (0.3.1-e3p.19, R3FIX4): new. In lab run L25 both replicas of the Rancher cluster agent ran on one node;
+# its drain stopped both and Rancher showed the cluster "unavailable" for 41 s.
+spread:
+  deployments: null
+  wait: null
+
 extraArgs: []
 extraEnv: []
 extraVolumes: []

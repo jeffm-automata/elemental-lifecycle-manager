@@ -71,6 +71,9 @@ type OSReconciler struct {
 	// OS image before the first of them is upgraded (see holdForPrePull). Zero does not hold the plan back: the first
 	// node then pulls the image in its own prepare step, as before.
 	PrePullWait time.Duration
+	// Spread moves a replica of the Deployments it is given off a node that runs all of their ready replicas, and
+	// holds the first plan back for a while until it has (see Spreader). Nil: nothing is moved or held.
+	Spread *Spreader
 	// PodReader lists the pods of the probe. Nil means the client of the reconciler.
 	PodReader client.Reader
 	// Now returns the current time. Nil means time.Now.
@@ -390,6 +393,12 @@ func (r *OSReconciler) Reconcile(ctx context.Context, config *upgrade.Config) (*
 	lastWorker := highlyAvailable && len(plans) > 1 && takesEveryWorker(plans[len(plans)-1], nodes, exclude)
 	concurrent := highlyAvailable && !onePass && !lastWorker
 
+	// Replicas that should not all stop with one node are moved apart first; the moves overlap the pre-pull.
+	spreadHold, err := r.Spread.HoldFirstPlan(ctx, plans[0])
+	if err != nil {
+		return nil, err
+	}
+
 	// The first plan (the control plane plan) is created once its nodes have the OS image, or the wait is over.
 	hold, err := r.holdForPrePull(ctx, config, plans[0], nodes)
 	if err != nil {
@@ -397,6 +406,9 @@ func (r *OSReconciler) Reconcile(ctx context.Context, config *upgrade.Config) (*
 	}
 	if hold != nil {
 		return hold, nil
+	}
+	if spreadHold != nil {
+		return spreadHold, nil
 	}
 
 	// reconcile each plan in the prepared list.

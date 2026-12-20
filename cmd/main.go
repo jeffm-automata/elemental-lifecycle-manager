@@ -33,6 +33,7 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
@@ -281,6 +282,12 @@ func main() {
 	// The role of the Lifecycle Manager lets it list pods, not watch them: no cache.
 	osReconciler.PodReader = mgr.GetAPIReader()
 	kubernetesReconciler := reconcilers.NewKubernetesReconciler(k8sClient, sucPlanReconciler, packagedComponentsHandler)
+	// Replicas of some Deployments (by default the Rancher cluster agent, which does not exist without Rancher) are
+	// kept from all running on the node that is upgraded. "none" switches it off.
+	if spreader := newSpreader(k8sClient, mgr.GetAPIReader()); spreader != nil {
+		osReconciler.Spread = spreader
+		kubernetesReconciler.Spread = spreader
+	}
 	// Standing plans are only needed while nobody asks a new machine what it runs.
 	kubernetesReconciler.RemovePlansWhenDone = osReconciler.ProbeImage != ""
 
@@ -329,4 +336,27 @@ func main() {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
 	}
+}
+
+// newSpreader returns the Spreader of the OS and Kubernetes phases from ELEMENTAL_SPREAD_DEPLOYMENTS and
+// ELEMENTAL_SPREAD_WAIT, or nil when it is switched off. Pods are listed without a cache: the role of the Lifecycle
+// Manager lets it list pods, not watch them.
+func newSpreader(c client.Client, podReader client.Reader) *reconcilers.Spreader {
+	deployments, err := reconcilers.ParseSpreadDeployments(os.Getenv("ELEMENTAL_SPREAD_DEPLOYMENTS"))
+	if err != nil {
+		setupLog.Error(err, "ELEMENTAL_SPREAD_DEPLOYMENTS is ignored")
+		deployments = reconcilers.DefaultSpreadDeployments
+	}
+	wait, err := reconcilers.ParseSpreadWait(os.Getenv("ELEMENTAL_SPREAD_WAIT"))
+	if err != nil {
+		setupLog.Error(err, "ELEMENTAL_SPREAD_WAIT is ignored")
+		wait = reconcilers.DefaultSpreadWait
+	}
+	if strings.TrimSpace(os.Getenv("ELEMENTAL_SPREAD_DEPLOYMENTS")) == "none" {
+		setupLog.Info("Replicas are not spread over the nodes during upgrades")
+		return nil
+	}
+	setupLog.Info("Replicas are kept from all running on the node that is upgraded",
+		"deployments", deployments, "label", reconcilers.SpreadLabel, "wait", wait.String())
+	return &reconcilers.Spreader{Client: c, PodReader: podReader, Deployments: deployments, Wait: wait}
 }

@@ -83,6 +83,11 @@ type KubernetesReconciler struct {
 	// Spread moves a replica of the Deployments it is given off a node that runs all of their ready replicas, and
 	// holds the first plan back for a while until it has (see Spreader). Nil: nothing is moved or held.
 	Spread *Spreader
+
+	// Ask asks the nodes what they run (OSReconciler.AskNodes). With the Replace strategy a node then counts as
+	// replaced only when it also runs the operating system image of the release (ReplacedNodes). Nil: the nodes are
+	// counted by their kubelet version only, which does not see a replacement that keeps the Kubernetes version.
+	Ask NodeAsker
 }
 
 func NewKubernetesReconciler(
@@ -227,8 +232,10 @@ func (r *KubernetesReconciler) Reconcile(ctx context.Context, config *upgrade.Co
 }
 
 // reconcileReplace handles the Kubernetes phase when the nodes are replaced by an external actor. No Plan is
-// created and existing ones are deleted. The phase succeeds once the kubelet of every node reports the target version.
-// The packaged components snapshot and availability check of the in place upgrade are not run for this strategy.
+// created and existing ones are deleted. The phase succeeds once every node is replaced (ReplacedNodes): its kubelet
+// reports the target version and, when the nodes can be asked (Ask), it runs the operating system image of the
+// release. The packaged components snapshot and availability check of the in place upgrade are not run for this
+// strategy.
 func (r *KubernetesReconciler) reconcileReplace(ctx context.Context, config *upgrade.Config) (*upgrade.PhaseStatus, error) {
 	if err := deleteReleasePlans(ctx, r.Client, config.ReleaseNamespacedName.Name, plan.IsKubernetes); err != nil {
 		return nil, fmt.Errorf("deleting Kubernetes upgrade plans: %w", err)
@@ -239,23 +246,48 @@ func (r *KubernetesReconciler) reconcileReplace(ctx context.Context, config *upg
 		return nil, fmt.Errorf("listing cluster nodes: %w", err)
 	}
 
-	version, total, replaced := config.Kubernetes.Version, len(allNodes.Items), 0
-	for _, node := range allNodes.Items {
-		if kubeletVersionMatches(node.Status.NodeInfo.KubeletVersion, version) {
-			replaced++
+	version, total := config.Kubernetes.Version, len(allNodes.Items)
+	osImage := r.replaceTarget(config)
+
+	if osImage == "" {
+		replaced := len(ReplacedNodes(allNodes.Items, nil, version, ""))
+		if total == 0 || replaced != total {
+			return &upgrade.PhaseStatus{
+				State:   lifecyclev1alpha1.UpgradeInProgress,
+				Message: fmt.Sprintf("Upgrade strategy Replace: waiting for nodes to be replaced, %d of %d run %s", replaced, total, version),
+			}, nil
 		}
+		return &upgrade.PhaseStatus{
+			State:   lifecyclev1alpha1.UpgradeSucceeded,
+			Message: fmt.Sprintf("All %d nodes run %s (replaced)", total, version),
+		}, nil
 	}
 
+	// A machine that joins is asked as soon as it is there: the probe plan selects every node, also later ones.
+	answers, missing, _, err := r.Ask(ctx, config.ReleaseNamespacedName, config.ReleaseVersion, allNodes.Items)
+	if err != nil {
+		return nil, fmt.Errorf("asking the nodes which operating system image they run: %w", err)
+	}
+	replaced := len(ReplacedNodes(allNodes.Items, answers, version, osImage))
+
 	if total == 0 || replaced != total {
-		return &upgrade.PhaseStatus{
-			State:   lifecyclev1alpha1.UpgradeInProgress,
-			Message: fmt.Sprintf("Upgrade strategy Replace: waiting for nodes to be replaced, %d of %d run %s", replaced, total, version),
-		}, nil
+		message := fmt.Sprintf("Upgrade strategy Replace: waiting for nodes to be replaced, %d of %d are machines of release %s (Kubernetes %s, operating system image %s)",
+			replaced, total, config.ReleaseVersion, version, osImage)
+		if len(missing) > 0 {
+			message += fmt.Sprintf("; %d have not said yet which image they run", len(missing))
+		}
+		return &upgrade.PhaseStatus{State: lifecyclev1alpha1.UpgradeInProgress, Message: message}, nil
+	}
+
+	// Every node has answered: the probe plan is not needed any more (as at the end of the operating system phase).
+	probe := &upgradecattlev1.Plan{ObjectMeta: metav1.ObjectMeta{Namespace: plan.Namespace, Name: plan.NodeProbeName(config.ReleaseVersion)}}
+	if err := r.Delete(ctx, probe); client.IgnoreNotFound(err) != nil {
+		return nil, fmt.Errorf("deleting plan %q: %w", probe.Name, err)
 	}
 
 	return &upgrade.PhaseStatus{
 		State:   lifecyclev1alpha1.UpgradeSucceeded,
-		Message: fmt.Sprintf("All %d nodes run %s (replaced)", total, version),
+		Message: fmt.Sprintf("All %d nodes are machines of release %s: Kubernetes %s, operating system image %s (replaced)", total, config.ReleaseVersion, version, osImage),
 	}, nil
 }
 

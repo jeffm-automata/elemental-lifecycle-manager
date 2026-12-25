@@ -174,7 +174,7 @@ func (r *OSReconciler) probeNodes(ctx context.Context, config *upgrade.Config, n
 	onTarget := func() map[string]bool {
 		out := map[string]bool{}
 		for _, node := range nodes {
-			if answer, ok := answers[node.Name]; ok && answer.Error == "" && nodeprobe.SameImage(answer.OSImage, config.OS.Image) {
+			if answer, ok := answers[node.Name]; ok && answer.Error == "" && answerIsFor(answer, &node) && nodeprobe.SameImage(answer.OSImage, config.OS.Image) {
 				out[node.Name] = true
 			}
 		}
@@ -221,22 +221,16 @@ func (r *OSReconciler) probeNodes(ctx context.Context, config *upgrade.Config, n
 // storedAnswers returns the answers of the nodes for a release version that are kept beside the cached manifests.
 // Answers that can not be read are asked for again.
 func (r *OSReconciler) storedAnswers(ctx context.Context, namespace, releaseVersion string) (map[string]nodeprobe.Result, error) {
-	cache := &release.ManifestCache{Client: r.Client}
-	answers := map[string]nodeprobe.Result{}
-	if stored, found, err := cache.GetValue(ctx, namespace, probeKey(releaseVersion)); err != nil {
-		return nil, fmt.Errorf("reading the answers of the nodes: %w", err)
-	} else if found {
-		_ = json.Unmarshal([]byte(stored), &answers)
-	}
-	return answers, nil
+	return StoredProbeAnswers(ctx, r.Client, namespace, releaseVersion)
 }
 
-// unanswered returns the sorted names of the given nodes that have no answer.
+// unanswered returns the sorted names of the given nodes that have no answer. An answer that another node object of
+// the same name gave (a replaced machine with the same host name) is no answer of this node.
 func unanswered(answers map[string]nodeprobe.Result, nodes []corev1.Node) []string {
 	var out []string
-	for _, node := range nodes {
-		if _, ok := answers[node.Name]; !ok {
-			out = append(out, node.Name)
+	for i := range nodes {
+		if answer, ok := answers[nodes[i].Name]; !ok || !answerIsFor(answer, &nodes[i]) {
+			out = append(out, nodes[i].Name)
 		}
 	}
 	slices.Sort(out)
@@ -292,6 +286,10 @@ func (r *OSReconciler) AskNodes(ctx context.Context, releaseNN types.NamespacedN
 		return nil, nil, false, fmt.Errorf("listing the pods of plan %q: %w", probe.Name, err)
 	}
 
+	byName := map[string]*corev1.Node{}
+	for i := range nodes {
+		byName[nodes[i].Name] = &nodes[i]
+	}
 	changed := false
 	for i := range pods.Items {
 		pod := &pods.Items[i]
@@ -301,10 +299,18 @@ func (r *OSReconciler) AskNodes(ctx context.Context, releaseNN types.NamespacedN
 			}
 			// Only a node that has not answered is listened to: a pod of an earlier run of the plan may still be
 			// there, and what it said about a node has been overtaken by the upgrade of that node.
-			if _, known := answers[pod.Spec.NodeName]; known {
+			node := byName[pod.Spec.NodeName]
+			if answer, known := answers[pod.Spec.NodeName]; known && (node == nil || answerIsFor(answer, node)) {
+				continue
+			}
+			// A pod that is older than the node object ran on an earlier machine of the same name.
+			if node != nil && pod.CreationTimestamp.Before(&node.CreationTimestamp) {
 				continue
 			}
 			if answer, ok := nodeprobe.Parse(status.State.Terminated.Message); ok {
+				if node != nil {
+					answer.NodeUID = string(node.UID)
+				}
 				answers[pod.Spec.NodeName] = answer
 				changed = true
 			}

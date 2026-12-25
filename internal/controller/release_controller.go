@@ -117,6 +117,11 @@ type ReleaseReconciler struct {
 	AgentHandoff        *metav1.LabelSelector
 	AgentHandoffTimeout time.Duration
 
+	// NodesAsked is set when the nodes are asked what they run (the node probe of the operating system phase). The
+	// progress of the Replace strategy then counts a node as replaced only when it runs the operating system image
+	// of the release, as the Kubernetes phase does (reconcilers.ReplacedNodes).
+	NodesAsked bool
+
 	// Preflight makes the checks that run before an upgrade changes anything. Optional: without it an upgrade
 	// starts unchecked, as it did before the checks existed.
 	Preflight PreflightRunner

@@ -32,6 +32,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	lifecyclev1alpha1 "github.com/suse/elemental-lifecycle-manager/api/v1alpha1"
+	"github.com/suse/elemental-lifecycle-manager/internal/nodeprobe"
 	"github.com/suse/elemental-lifecycle-manager/internal/plan"
 	"github.com/suse/elemental-lifecycle-manager/internal/upgrade"
 	"github.com/suse/elemental-lifecycle-manager/internal/upgrade/reconcilers"
@@ -67,6 +68,9 @@ type progressInput struct {
 	Failed []string
 	// Previous is the progress that was reported before for the same generation of the Release.
 	Previous *lifecyclev1alpha1.ReleaseProgress
+	// Replaced is set for the Replace strategy: the names of the nodes that are replaced (reconcilers.ReplacedNodes).
+	// A node then counts both of its steps when it is in it, and none otherwise, whatever its kubelet says.
+	Replaced map[string]bool
 }
 
 // computeProgress returns how far an upgrade has come. See lifecyclev1alpha1.ReleaseProgress for the rule.
@@ -102,6 +106,11 @@ func computeProgress(in progressInput) *lifecyclev1alpha1.ReleaseProgress {
 		osDone := osPhaseDone || nodeOSUpgraded(node, in)
 		kubernetesDone := kubernetesPhaseDone ||
 			(in.KubernetesVersion != "" && reconcilers.KubeletVersionMatches(node.Status.NodeInfo.KubeletVersion, in.KubernetesVersion))
+		if in.Replaced != nil {
+			// The operating system phase is skipped for this strategy; a node is done when it is a replaced one.
+			osDone = kubernetesPhaseDone || in.Replaced[node.Name]
+			kubernetesDone = osDone
+		}
 
 		if !in.ComponentsOnly {
 			total += 2
@@ -265,6 +274,24 @@ func (r *ReleaseReconciler) updateProgress(ctx context.Context, release *lifecyc
 		); err != nil {
 			log.FromContext(ctx).Error(err, "Progress not updated: listing plans")
 			return
+		}
+
+		if config.ReplaceNodes() && in.KubernetesVersion != "" {
+			in.Replaced = map[string]bool{}
+			osImage := ""
+			var answers map[string]nodeprobe.Result
+			if r.NodesAsked && config.OS != nil {
+				osImage = config.OS.Image
+				stored, err := reconcilers.StoredProbeAnswers(ctx, r.Client, release.Namespace, config.ReleaseVersion)
+				if err != nil {
+					log.FromContext(ctx).Error(err, "Progress not updated: reading the answers of the nodes")
+					return
+				}
+				answers = stored
+			}
+			for _, name := range reconcilers.ReplacedNodes(nodes.Items, answers, in.KubernetesVersion, osImage) {
+				in.Replaced[name] = true
+			}
 		}
 
 		in.OSPlans = map[string]*upgradecattlev1.Plan{}

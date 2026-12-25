@@ -322,6 +322,10 @@ func main() {
 	}
 	// Standing plans are only needed while nobody asks a new machine what it runs.
 	kubernetesReconciler.RemovePlansWhenDone = osReconciler.ProbeImage != ""
+	// The Replace strategy counts a node as replaced only when it also runs the image of the release (L49).
+	if osReconciler.ProbeImage != "" {
+		kubernetesReconciler.Ask = osReconciler.AskNodes
+	}
 
 	if err := (&controller.ReleaseReconciler{
 		Client:              mgr.GetClient(),
@@ -335,6 +339,7 @@ func main() {
 		AgentHandoff:        agentHandoff,
 		AgentHandoffTimeout: agentHandoffTimeout,
 		Preflight:           preflightRunner,
+		NodesAsked:          osReconciler.ProbeImage != "",
 		Attempts:            attempts,
 		Pipeline: upgrade.NewPipeline(
 			priorityHelmReconciler,

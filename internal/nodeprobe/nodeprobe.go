@@ -63,6 +63,10 @@ type Result struct {
 	ReleaseManifest string `json:"releaseManifest,omitempty"`
 	// Error says why nothing could be read. A node that does not answer is upgraded as before.
 	Error string `json:"error,omitempty"`
+	// NodeUID is the UID of the Node object that gave the answer. The probe does not know it: the Lifecycle Manager
+	// sets it when it keeps the answer, so that the answer of a machine is not taken for a later machine of the same
+	// name. Empty in answers kept before it existed.
+	NodeUID string `json:"nodeUID,omitempty"`
 }
 
 var (

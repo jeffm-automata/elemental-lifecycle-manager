@@ -159,8 +159,17 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 
 	release := &lifecyclev1alpha1.Release{}
 	if err := r.Get(ctx, req.NamespacedName, release); err != nil {
+		if apierrors.IsNotFound(err) {
+			// The Release was deleted: the node probe plans it made go with it (removeOrphanProbePlans).
+			return ctrl.Result{}, r.removeOrphanProbePlans(ctx)
+		}
 		logger.Error(err, "unable to fetch Release")
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+		return ctrl.Result{}, err
+	}
+
+	// Probe plans of a Release that was deleted while the controller did not run are removed with the next one.
+	if err := r.removeOrphanProbePlans(ctx); err != nil {
+		logger.Error(err, "unable to remove the node probe plans of deleted Releases")
 	}
 
 	// Store original Release resource status before any reconciliation has been done
@@ -1076,6 +1085,49 @@ func (r *ReleaseReconciler) validateKnownFields(ctx context.Context, release *li
 	return nil
 }
 
+// removeOrphanProbePlans deletes the node probe plans (plan.IsNodeProbe) whose Release no longer exists.
+//
+// The probe plans are made for a Release (the operating system phase, and the checks of a first Release that read
+// the release the nodes were installed from) and labelled with its name, in the namespace of the upgrade controller.
+// A Release lives in another namespace, so the plans can not carry an owner reference to it, and a finalizer would
+// make the deletion of a Release depend on the admission webhook (which refuses an update while an upgrade is in
+// progress) and on the controller being installed. So the plans are removed when the controller sees that their
+// Release is gone: on the reconcile of the deleted Release, on any later reconcile, and when such a plan shows up
+// (mapPlanToRelease). The probe changes nothing on a node; its plan only stayed behind (L50, finding 6). Other plans
+// of a deleted Release are left as before: one may be at work on a node.
+func (r *ReleaseReconciler) removeOrphanProbePlans(ctx context.Context) error {
+	releases := &lifecyclev1alpha1.ReleaseList{}
+	if err := r.List(ctx, releases); err != nil {
+		return fmt.Errorf("listing releases: %w", err)
+	}
+	alive := map[string]bool{}
+	for i := range releases.Items {
+		if releases.Items[i].DeletionTimestamp.IsZero() {
+			alive[releases.Items[i].Name] = true
+		}
+	}
+
+	plans := &upgradecattlev1.PlanList{}
+	if err := r.List(ctx, plans, client.InNamespace(plan.Namespace), client.HasLabels{lifecyclev1alpha1.ReleaseNameLabel}); err != nil {
+		return fmt.Errorf("listing node probe plans: %w", err)
+	}
+
+	var errs []error
+	for i := range plans.Items {
+		p := &plans.Items[i]
+		owner := p.Labels[lifecyclev1alpha1.ReleaseNameLabel]
+		if !plan.IsNodeProbe(p.Name) || owner == "" || alive[owner] {
+			continue
+		}
+		log.FromContext(ctx).Info("Deleting the node probe plan of a deleted Release", "plan", p.Name, "release", owner)
+		if err := r.Delete(ctx, p); err != nil && !apierrors.IsNotFound(err) {
+			errs = append(errs, fmt.Errorf("deleting plan %s: %w", p.Name, err))
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
 // cleanupOldVersionPlans deletes SUC Plans from a previous version.
 func (r *ReleaseReconciler) cleanupOldVersionPlans(ctx context.Context, releaseName, oldVersion string) error {
 	logger := log.FromContext(ctx)
@@ -1219,6 +1271,12 @@ func (r *ReleaseReconciler) mapPlanToRelease(ctx context.Context, obj client.Obj
 				NamespacedName: client.ObjectKeyFromObject(&rel),
 			}}
 		}
+	}
+
+	// A node probe plan whose Release is gone (deleted while the controller did not run): a request for the missing
+	// Release finds nothing, and the reconcile of a deleted Release removes such plans (removeOrphanProbePlans).
+	if plan.IsNodeProbe(obj.GetName()) {
+		return []ctrl.Request{{NamespacedName: types.NamespacedName{Namespace: obj.GetNamespace(), Name: releaseName}}}
 	}
 
 	return nil

@@ -36,7 +36,10 @@ import (
 	"github.com/suse/elemental-lifecycle-manager/internal/upgrade/reconcilers/testutil"
 )
 
-const c58ControlPlane = "e3p-cp1"
+const (
+	c58ControlPlane = "e3p-cp1"
+	c58Upgrade      = "upgrade"
+)
 
 const c58FallbackMessage = plan.TrialFallbackPrefix + " node w1 fell back from the trial boot of OS image reg/os:2 (snapshot 3) to snapshot 2 in phase OS: " +
 	"the health check did not pass within 900 s: exit status 1. The node runs its previous operating system and is not upgraded again; the upgrade stops here."
@@ -47,12 +50,12 @@ func c58FallbackPods(planName string, at time.Time) []client.Object {
 	return []client.Object{
 		// The pod that upgraded the node and asked for the reboot into the trial.
 		withCreated(attemptPod("apply-trial", "w1", planName, corev1.PodFailed, nil,
-			[]corev1.ContainerStatus{ended("upgrade", 255, "Unknown", "", at)}), at.Add(-5*time.Minute)),
+			[]corev1.ContainerStatus{ended(c58Upgrade, 255, "Unknown", "", at)}), at.Add(-5*time.Minute)),
 		// Two pods on the fallback (the job starts a new one after its back-off).
 		withCreated(attemptPod("apply-fell1", "w1", planName, corev1.PodFailed, nil,
-			[]corev1.ContainerStatus{ended("upgrade", plan.TrialFallbackExitCode, "Error", c58FallbackMessage, at.Add(16*time.Minute))}), at.Add(15*time.Minute)),
+			[]corev1.ContainerStatus{ended(c58Upgrade, plan.TrialFallbackExitCode, "Error", c58FallbackMessage, at.Add(16*time.Minute))}), at.Add(15*time.Minute)),
 		withCreated(attemptPod("apply-fell2", "w1", planName, corev1.PodFailed, nil,
-			[]corev1.ContainerStatus{ended("upgrade", plan.TrialFallbackExitCode, "Error", c58FallbackMessage, at.Add(17*time.Minute))}), at.Add(16*time.Minute)),
+			[]corev1.ContainerStatus{ended(c58Upgrade, plan.TrialFallbackExitCode, "Error", c58FallbackMessage, at.Add(17*time.Minute))}), at.Add(16*time.Minute)),
 	}
 }
 
@@ -150,7 +153,7 @@ func TestAFailedPlanWithAFallbackIsNotRetried(t *testing.T) {
 	plain := existing.DeepCopy()
 	plain.ResourceVersion = ""
 	plainClient := testutil.NewFakeClient(testutil.NewTestScheme(), plain, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "w1"}},
-		attemptPod("apply-err", "w1", planName, corev1.PodFailed, nil, []corev1.ContainerStatus{ended("upgrade", 1, "Error", "ERROR: the OS upgrade failed.", at)}))
+		attemptPod("apply-err", "w1", planName, corev1.PodFailed, nil, []corev1.ContainerStatus{ended(c58Upgrade, 1, "Error", "ERROR: the OS upgrade failed.", at)}))
 	rec = reconcilers.NewSUCPlanReconciler(plainClient)
 	rec.Attempts, rec.Now = &reconcilers.AttemptLog{}, func() time.Time { return at.Add(time.Hour) }
 	if result, err = rec.Reconcile(ctx, desired); err != nil || !strings.Contains(result.Status.Message, "Retry 1 of 3") {
@@ -207,6 +210,41 @@ func TestTheOSPlansCarryTheReleaseManifestAndTheTrialSettings(t *testing.T) {
 		}
 		if upgrades != 2 {
 			t.Errorf("trial %v: the control plane and the worker plan, got %d", trial, upgrades)
+		}
+	}
+}
+
+// On a plan with a trial boot the pod after the reboot waits for the confirm, longer than rebootOutcomeAfter: the reboot into
+// the trial is not counted as a failed attempt while it waits, nor once it has succeeded.
+func TestTheWaitForTheConfirmIsNotAFailedAttempt(t *testing.T) {
+	ctx := context.Background()
+	const planName = "elemental-os-worker-16-1-79-91-e3p-3"
+	at := time.Date(2026, 12, 26, 1, 0, 0, 0, time.UTC)
+
+	for _, trial := range []bool{true, false} {
+		desired := &upgradecattlev1.Plan{ObjectMeta: metav1.ObjectMeta{Name: planName, Namespace: agentNamespace},
+			Spec: upgradecattlev1.PlanSpec{Upgrade: &upgradecattlev1.ContainerSpec{Image: "reg/os:2"}}}
+		plan.OSUpgrade{Trial: trial}.Apply(desired)
+		existing := desired.DeepCopy()
+		existing.Status.Applying = []string{"w1"}
+		c := testutil.NewFakeClient(testutil.NewTestScheme(), existing,
+			withCreated(attemptPod("apply-trial", "w1", planName, corev1.PodFailed, nil,
+				[]corev1.ContainerStatus{ended(c58Upgrade, 255, "Unknown", "", at)}), at.Add(-5*time.Minute)),
+			withCreated(attemptPod("apply-wait", "w1", planName, corev1.PodRunning, nil,
+				[]corev1.ContainerStatus{{Name: c58Upgrade, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(at.Add(2 * time.Minute))}}}}),
+				at.Add(2*time.Minute)))
+		log := &reconcilers.AttemptLog{}
+		rec := reconcilers.NewSUCPlanReconciler(c)
+		rec.Attempts, rec.Now = log, func() time.Time { return at.Add(8 * time.Minute) }
+		if _, err := rec.Reconcile(ctx, desired); err != nil {
+			t.Fatal(err)
+		}
+		got := log.Drain()
+		if trial && len(got) != 0 {
+			t.Errorf("with a trial boot the wait for the confirm is not a failure: %+v", got)
+		}
+		if !trial && len(got) != 1 {
+			t.Errorf("without a trial a step that runs this long does the upgrade again, as before: %+v", got)
 		}
 	}
 }

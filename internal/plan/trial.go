@@ -127,6 +127,20 @@ func ReleaseManifestURI(registry, version string) string {
 	return "oci://" + strings.TrimPrefix(registry, "oci://") + ":" + version
 }
 
+// HasTrial reports whether the upgrade step of a plan is told to upgrade with a trial boot.
+func HasTrial(p *upgradecattlev1.Plan) bool {
+	if p == nil || p.Spec.Upgrade == nil {
+		return false
+	}
+	for _, e := range p.Spec.Upgrade.Env {
+		if e.Name == envTrial {
+			enabled, err := strconv.ParseBool(e.Value)
+			return err == nil && enabled
+		}
+	}
+	return false
+}
+
 // IsTrialFallback reports whether a container of an OS plan ended because its node fell back from a trial boot.
 func IsTrialFallback(container string, exitCode int32, message string) bool {
 	return container == "upgrade" && exitCode == TrialFallbackExitCode && strings.HasPrefix(strings.TrimSpace(message), TrialFallbackPrefix)

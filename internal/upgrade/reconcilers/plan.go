@@ -379,7 +379,7 @@ func (p *SUCPlanReconciler) failedAttempts(ctx context.Context, plan *upgradecat
 		for i, pod := range nodePods {
 			attempts, interrupted := podAttempts(pod, plan.Name)
 			if interrupted {
-				switch interruptionOutcome(nodePods[i+1:], now) {
+				switch interruptionOutcome(nodePods[i+1:], now, !planbuilder.HasTrial(plan)) {
 				case interruptionWasReboot, interruptionNotKnown:
 					// Only the entries of the upgrade step are held back: another container of the same pod that
 					// ended with an error is an attempt that failed whatever happened to the step after it.
@@ -450,7 +450,11 @@ const (
 
 // interruptionOutcome says what an interruption of the upgrade step on a node was, from the pods of the same plan
 // that came after it on that node (oldest first).
-func interruptionOutcome(later []*corev1.Pod, now time.Time) int {
+//
+// judgeRunning lets a step that is still running after rebootOutcomeAfter count as the upgrade done again. Not so for a plan
+// with a trial boot: there the step after the reboot waits until the trial is confirmed (up to the trial timeout), so only
+// how it ends tells: success or a fallback, the reboot; another error or another interruption, a failure.
+func interruptionOutcome(later []*corev1.Pod, now time.Time, judgeRunning bool) int {
 	for _, next := range later {
 		if next.Status.Phase == corev1.PodSucceeded {
 			return interruptionWasReboot
@@ -471,7 +475,7 @@ func interruptionOutcome(later []*corev1.Pod, now time.Time) int {
 			case status.State.Terminated != nil || status.LastTerminationState.Terminated != nil:
 				return interruptionWasFailure
 			case status.State.Running != nil:
-				if now.Sub(status.State.Running.StartedAt.Time) > rebootOutcomeAfter {
+				if judgeRunning && now.Sub(status.State.Running.StartedAt.Time) > rebootOutcomeAfter {
 					return interruptionWasFailure
 				}
 				started = true

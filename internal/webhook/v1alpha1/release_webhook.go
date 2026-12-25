@@ -226,6 +226,11 @@ func (r *ReleaseValidator) validateRollout(ctx context.Context, release *lifecyc
 			lifecyclev1alpha1.MinDrainTimeout, lifecyclev1alpha1.MaxDrainTimeout, t.Duration)
 	}
 
+	if release.Spec.DisableDrain && release.Spec.DrainEveryNode {
+		return fmt.Errorf("drainEveryNode and disableDrain contradict each other: drainEveryNode drains every node, " +
+			"disableDrain drains none; set one of them")
+	}
+
 	wanted := release.Spec.ControlPlaneConcurrency
 	if wanted == nil || *wanted <= 1 {
 		return nil

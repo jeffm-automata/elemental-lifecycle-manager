@@ -47,6 +47,7 @@ spec:
 | `spec.version`      | Target version of the release. Use semantic versioning, when possible.  | `true`   |
 | `spec.registry`     | OCI registry from which LCM will fetch the release metadata. Metadata must be defined in the form of a [release manifest](https://github.com/SUSE/elemental/blob/main/docs/release-manifest.md).   | `true`   |
 | `spec.disableDrain` | Disables node drains during upgrade phases. Defaults to `false`.        | `false`  |
+| `spec.drainEveryNode` | Drains also the node of a role that has only one node (the only control plane node, the only worker), which is otherwise cordoned and not drained. Can not be combined with `spec.disableDrain`. Defaults to `false`. See [Drain](#drain). | `false`  |
 | `spec.workerConcurrency` | Maximum number of worker nodes upgraded at the same time during the operating system and Kubernetes upgrade phases. Must be `1` or greater. Defaults to `1`. See [Worker Concurrency](#worker-concurrency). | `false`  |
 | `spec.upgradeStrategy` | How the nodes reach the operating system and Kubernetes versions of the release: `InPlace` or `Replace`. Defaults to `InPlace`. See [Upgrade Strategy](#upgrade-strategy). | `false`  |
 | `spec.componentConfiguration.helm` | Provide configurations to Helm chart components specified in the release. | `false` |
@@ -59,6 +60,12 @@ When setting this field, consider the following:
 
 * All worker nodes that are upgraded at the same time are cordoned and, unless draining is disabled, drained together. The remaining nodes must have the capacity to run the evicted workloads, and `PodDisruptionBudgets` must allow the evictions. A drain that cannot complete blocks the upgrade of that node.
 * The value is applied when LCM creates the [SUC Plans](https://github.com/rancher/system-upgrade-controller/tree/master#api-documentation) for an operating system or Kubernetes version. Plans that already exist for the same version are not changed.
+
+### Drain
+
+By default a node is cordoned and drained before its upgrade job runs, as long as its role (control plane, worker) has more than one node. The only node of a role is cordoned and not drained, because its workloads may have nowhere else to run; its pods are stopped by the reboot. `spec.drainEveryNode: true` drains such a node as well, so that every pod a drain moves is evicted before its node reboots; the other nodes must then have room for those pods. `spec.disableDrain: true` drains no node.
+
+A node that is cordoned and not drained still has the pods of Rancher's cluster agent (label `app=cattle-cluster-agent`) evicted before its reboot, so that the replacement runs on another node by then (controller setting `agentHandoff`, environment variables `ELEMENTAL_AGENT_HANDOFF` and `ELEMENTAL_AGENT_HANDOFF_TIMEOUT`; `none` switches it off). On a cluster without those pods nothing is evicted.
 
 ### Upgrade Strategy
 

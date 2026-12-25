@@ -33,11 +33,13 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	lifecyclev1alpha1 "github.com/suse/elemental-lifecycle-manager/api/v1alpha1"
+	"github.com/suse/elemental-lifecycle-manager/internal/nodeprobe"
 	"github.com/suse/elemental-lifecycle-manager/internal/release"
 	"github.com/suse/elemental-lifecycle-manager/internal/upgradepath"
 )
@@ -74,6 +76,11 @@ type Checker struct {
 	ReadFacts func(ctx context.Context, registry, version string) (*release.Facts, error)
 	// ImageReachable reports whether the manifest of an image can be read from its registry.
 	ImageReachable func(ctx context.Context, imageRef string) error
+	// AskNodes asks the nodes what they run (the node probe that the operating system phase uses as well, see
+	// reconcilers.OSReconciler.AskNodes): the answers so far, the nodes that have not answered, and whether their
+	// time is up. Nil: the release that the nodes were installed from is not checked for the first Release.
+	// It creates the probe plan when it does not exist; the plan neither cordons nor drains a node.
+	AskNodes func(ctx context.Context, rel *lifecyclev1alpha1.Release, nodes []corev1.Node) (map[string]nodeprobe.Result, []string, bool, error)
 	// NodeFilesystem returns the free space of a node. Nil leaves the check to the disk pressure
 	// condition of the nodes alone.
 	NodeFilesystem func(ctx context.Context, nodeName string) (*FilesystemStats, error)
@@ -173,7 +180,8 @@ func (c *Checker) settle(node string, available int64, now time.Time) (judged in
 }
 
 // Run makes all checks for the upgrade that the given Release asks for and returns their outcome.
-// It reads only: nothing on the cluster or in a registry is changed.
+// It changes nothing on the nodes, the charts or in a registry. The one object it may create is the node probe
+// plan of the first Release of a cluster (checkInstalledRelease), which neither cordons nor drains a node.
 func (c *Checker) Run(ctx context.Context, rel *lifecyclev1alpha1.Release) *lifecyclev1alpha1.PreflightStatus {
 	now := time.Now
 	if c.Now != nil {
@@ -186,6 +194,9 @@ func (c *Checker) Run(ctx context.Context, rel *lifecyclev1alpha1.Release) *life
 		c.checkUpgradePath(ctx, rel, facts, factsErr),
 		c.checkRegistry(ctx, rel, facts, factsErr),
 		c.checkDiskSpace(ctx),
+	}
+	if installed, asked := c.checkInstalledRelease(ctx, rel, facts, factsErr); asked {
+		checks = append(checks, installed)
 	}
 
 	has := func(state lifecyclev1alpha1.PreflightCheckState) bool {
@@ -278,6 +289,110 @@ func (c *Checker) checkUpgradePath(ctx context.Context, rel *lifecyclev1alpha1.R
 	return check(name, lifecyclev1alpha1.PreflightPassed,
 		"Release %s (line %q, Kubernetes %s) is a valid upgrade from %s: not a downgrade, the same line, not withdrawn, no Kubernetes minor version skipped",
 		rel.Spec.Version, facts.Lineage, facts.KubernetesVersion, from)
+}
+
+// checkInstalledRelease applies the upgrade path rules that need the release the cluster was installed from, for
+// the first Release of a cluster. Such a Release has no applied release to compare with, and what the nodes report
+// to the API (their Kubernetes version) does not tell a release of the same Kubernetes version that is older, or
+// one of another line. The nodes still run their installation, whose release marker names the release manifest
+// the node image was built from; the node probe reads it.
+//
+// Refused: a target of another line (the last path element of the manifest repository differs, as in the rule of
+// the webhook when the lineage is unknown) and a target older than the release a node was installed from. A node
+// that does not answer in time, or whose answer does not tell, is not judged; when no node tells, the check is
+// Unknown and does not block. It reports false when the check does not apply: a Release that has been applied
+// before, or no probe.
+func (c *Checker) checkInstalledRelease(ctx context.Context, rel *lifecyclev1alpha1.Release, facts *release.Facts, factsErr error) (lifecyclev1alpha1.PreflightCheck, bool) {
+	const name = lifecyclev1alpha1.PreflightCheckInstalledRelease
+
+	if c.AskNodes == nil || rel.Status.Version != "" {
+		return lifecyclev1alpha1.PreflightCheck{}, false
+	}
+
+	nodes := &corev1.NodeList{}
+	if err := c.Client.List(ctx, nodes); err != nil {
+		return check(name, lifecyclev1alpha1.PreflightUnknown, "The nodes could not be listed: %v", err), true
+	}
+	if len(nodes.Items) == 0 {
+		return check(name, lifecyclev1alpha1.PreflightUnknown, "The cluster reports no node"), true
+	}
+
+	answers, missing, timedOut, err := c.AskNodes(ctx, rel, nodes.Items)
+	if err != nil {
+		return check(name, lifecyclev1alpha1.PreflightUnknown, "The nodes could not be asked which release they were installed from: %v", err), true
+	}
+	if len(missing) > 0 && !timedOut {
+		return check(name, lifecyclev1alpha1.PreflightPending, "Asking the nodes which release they were installed from: %d of %d have answered",
+			len(nodes.Items)-len(missing), len(nodes.Items)), true
+	}
+
+	targetRepository := repositoryName(rel.Spec.Registry)
+	if facts != nil && factsErr == nil && facts.Registry != "" {
+		targetRepository = repositoryName(facts.Registry)
+	}
+	targetVersion, versionErr := version.Parse(rel.Spec.Version)
+
+	var refusals, told []string
+	silent := append([]string{}, missing...)
+	for i := range nodes.Items {
+		node := nodes.Items[i].Name
+		answer, ok := answers[node]
+		if !ok {
+			continue
+		}
+		repository, installed, tells := answer.InstalledFrom()
+		if !tells {
+			silent = append(silent, node)
+			continue
+		}
+		told = append(told, fmt.Sprintf("%s: %s", node, installed))
+
+		if repositoryName(repository) != targetRepository {
+			refusals = append(refusals, fmt.Sprintf(
+				"release %s comes from another line of releases (repository %s): node %s was installed from release %s of the repository %s",
+				rel.Spec.Version, targetRepository, node, installed, repositoryName(repository)))
+			continue
+		}
+		if versionErr != nil {
+			continue
+		}
+		if cmp, err := targetVersion.Compare(installed); err == nil && cmp < 0 {
+			refusals = append(refusals, fmt.Sprintf(
+				"downgrade refused: release %s is older than release %s, which node %s was installed from", rel.Spec.Version, installed, node))
+		}
+	}
+	slices.Sort(silent)
+	silent = slices.Compact(silent)
+
+	switch {
+	case len(refusals) > 0:
+		return check(name, lifecyclev1alpha1.PreflightFailed, "Release %s is not a valid first release for this cluster: %s. "+
+			"Set a release of the same line that is not older, or delete this Release to give the upgrade up (nothing has been changed)",
+			rel.Spec.Version, strings.Join(refusals, "; ")), true
+	case len(told) == 0:
+		return check(name, lifecyclev1alpha1.PreflightUnknown,
+			"No node said which release it was installed from (nodes that were upgraded before, or that have no release marker): %s",
+			strings.Join(silent, ", ")), true
+	}
+
+	message := fmt.Sprintf("Release %s is not older than, and of the same line as, the release the nodes were installed from (%s)",
+		rel.Spec.Version, strings.Join(told, ", "))
+	if len(silent) > 0 {
+		message += "; not told by: " + strings.Join(silent, ", ")
+	}
+	return check(name, lifecyclev1alpha1.PreflightPassed, "%s", message), true
+}
+
+// repositoryName returns the last path element of a release manifest repository, without a scheme or a tag.
+func repositoryName(registry string) string {
+	registry = strings.TrimRight(strings.TrimPrefix(strings.TrimSpace(registry), "oci://"), "/")
+	if slash := strings.LastIndex(registry, "/"); slash >= 0 {
+		registry = registry[slash+1:]
+	}
+	if colon := strings.Index(registry, ":"); colon >= 0 {
+		registry = registry[:colon]
+	}
+	return registry
 }
 
 // checkRegistry checks that the release manifest can be read, which the upgrade can not do without, and that the

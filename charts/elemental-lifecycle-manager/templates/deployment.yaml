@@ -94,6 +94,14 @@ spec:
             - name: ELEMENTAL_SPREAD_WAIT
               value: {{ .Values.spread.wait | toString | quote }}
             {{- end }}
+            {{- if not (kindIs "invalid" .Values.agentHandoff.selector) }}
+            - name: ELEMENTAL_AGENT_HANDOFF
+              value: {{ .Values.agentHandoff.selector | toString | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" .Values.agentHandoff.timeout) }}
+            - name: ELEMENTAL_AGENT_HANDOFF_TIMEOUT
+              value: {{ .Values.agentHandoff.timeout | toString | quote }}
+            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

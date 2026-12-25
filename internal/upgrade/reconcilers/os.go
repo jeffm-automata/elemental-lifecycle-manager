@@ -31,6 +31,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -165,15 +166,9 @@ func (r *OSReconciler) probeNodes(ctx context.Context, config *upgrade.Config, n
 		return nil, nil, nil
 	}
 
-	cache := &release.ManifestCache{Client: r.Client}
-	namespace, key := config.ReleaseNamespacedName.Namespace, probeKey(config.ReleaseVersion)
-
-	answers := map[string]nodeprobe.Result{}
-	if stored, found, err := cache.GetValue(ctx, namespace, key); err != nil {
-		return nil, nil, fmt.Errorf("reading the answers of the nodes: %w", err)
-	} else if found {
-		// Answers that can not be read are asked for again.
-		_ = json.Unmarshal([]byte(stored), &answers)
+	answers, err := r.storedAnswers(ctx, config.ReleaseNamespacedName.Namespace, config.ReleaseVersion)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	onTarget := func() map[string]bool {
@@ -185,35 +180,94 @@ func (r *OSReconciler) probeNodes(ctx context.Context, config *upgrade.Config, n
 		}
 		return out
 	}
-	missing := func() []string {
-		var out []string
-		for _, node := range nodes {
-			if _, ok := answers[node.Name]; !ok {
-				out = append(out, node.Name)
-			}
-		}
-		return out
-	}
 
-	if len(missing()) == 0 {
+	if len(unanswered(answers, nodes)) == 0 {
 		return onTarget(), nil, nil
 	}
 
 	// Once the upgrade plans of this release exist the decision has been taken: a node that joins later is taken
 	// by them, as before.
 	cpPlan := &upgradecattlev1.Plan{}
-	err := r.Get(ctx, client.ObjectKey{Namespace: plan.Namespace, Name: plan.OSPlanName(config.OS.Version, true)}, cpPlan)
+	err = r.Get(ctx, client.ObjectKey{Namespace: plan.Namespace, Name: plan.OSPlanName(config.OS.Version, true)}, cpPlan)
 	if err == nil {
 		return onTarget(), nil, nil
 	} else if !apierrors.IsNotFound(err) {
 		return nil, nil, fmt.Errorf("retrieving OS control-plane plan: %w", err)
 	}
 
+	answers, stillMissing, timedOut, err := r.AskNodes(ctx, config.ReleaseNamespacedName, config.ReleaseVersion, nodes)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if len(stillMissing) == 0 {
+		return onTarget(), nil, nil
+	}
+
+	if !timedOut {
+		return nil, &upgrade.PhaseStatus{
+			State: lifecyclev1alpha1.UpgradeInProgress,
+			Message: fmt.Sprintf("Asking the nodes which operating system image they run, before any of them is visited: %d of %d have answered",
+				len(nodes)-len(stillMissing), len(nodes)),
+		}, nil
+	}
+
+	log.FromContext(ctx).Info("Nodes did not say which operating system image they run, they are upgraded as usual",
+		"nodes", strings.Join(stillMissing, ", "))
+
+	return onTarget(), nil, nil
+}
+
+// storedAnswers returns the answers of the nodes for a release version that are kept beside the cached manifests.
+// Answers that can not be read are asked for again.
+func (r *OSReconciler) storedAnswers(ctx context.Context, namespace, releaseVersion string) (map[string]nodeprobe.Result, error) {
+	cache := &release.ManifestCache{Client: r.Client}
+	answers := map[string]nodeprobe.Result{}
+	if stored, found, err := cache.GetValue(ctx, namespace, probeKey(releaseVersion)); err != nil {
+		return nil, fmt.Errorf("reading the answers of the nodes: %w", err)
+	} else if found {
+		_ = json.Unmarshal([]byte(stored), &answers)
+	}
+	return answers, nil
+}
+
+// unanswered returns the sorted names of the given nodes that have no answer.
+func unanswered(answers map[string]nodeprobe.Result, nodes []corev1.Node) []string {
+	var out []string
+	for _, node := range nodes {
+		if _, ok := answers[node.Name]; !ok {
+			out = append(out, node.Name)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// AskNodes asks the given nodes, with the node probe plan of the release version, what they run: the operating
+// system image and the release marker (internal/nodeprobe). It neither cordons nor drains a node and writes
+// nothing on it. The plan is created when it does not exist; the answers are read from its pods and kept beside
+// the cached manifests, so that the operating system phase and the checks before an upgrade share one probe.
+//
+// It returns every answer known so far, the nodes that have not answered, and whether the time given to the
+// nodes (ProbeTimeout) has passed. Without ProbeImage nothing is asked: no answers, every node missing, timed out.
+func (r *OSReconciler) AskNodes(ctx context.Context, releaseNN types.NamespacedName, releaseVersion string, nodes []corev1.Node) (map[string]nodeprobe.Result, []string, bool, error) {
+	if r.ProbeImage == "" {
+		return map[string]nodeprobe.Result{}, unanswered(nil, nodes), true, nil
+	}
+
+	answers, err := r.storedAnswers(ctx, releaseNN.Namespace, releaseVersion)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if missing := unanswered(answers, nodes); len(missing) == 0 {
+		return answers, nil, false, nil
+	}
+
 	command := r.ProbeCommand
 	if len(command) == 0 {
 		command = DefaultProbeCommand
 	}
-	probe := plan.NodeProbe(config.ReleaseNamespacedName.Name, config.ReleaseVersion, r.ProbeImage, command)
+	probe := plan.NodeProbe(releaseNN.Name, releaseVersion, r.ProbeImage, command)
 
 	existing := &upgradecattlev1.Plan{}
 	err = r.Get(ctx, client.ObjectKeyFromObject(probe), existing)
@@ -221,12 +275,12 @@ func (r *OSReconciler) probeNodes(ctx context.Context, config *upgrade.Config, n
 	case apierrors.IsNotFound(err):
 		probe.Annotations = map[string]string{probeStartedAnnotation: r.now().UTC().Format(time.RFC3339)}
 		if err = r.Create(ctx, probe); err != nil && !apierrors.IsAlreadyExists(err) {
-			return nil, nil, fmt.Errorf("creating plan %q: %w", probe.Name, err)
+			return nil, nil, false, fmt.Errorf("creating plan %q: %w", probe.Name, err)
 		}
 		existing = probe
 		log.FromContext(ctx).Info("Asking the nodes which operating system image they run", "plan", probe.Name)
 	case err != nil:
-		return nil, nil, fmt.Errorf("retrieving plan %q: %w", probe.Name, err)
+		return nil, nil, false, fmt.Errorf("retrieving plan %q: %w", probe.Name, err)
 	}
 
 	reader := r.PodReader
@@ -235,7 +289,7 @@ func (r *OSReconciler) probeNodes(ctx context.Context, config *upgrade.Config, n
 	}
 	pods := &corev1.PodList{}
 	if err = reader.List(ctx, pods, client.InNamespace(plan.Namespace), client.MatchingLabels{upgradeapi.LabelPlan: probe.Name}); err != nil {
-		return nil, nil, fmt.Errorf("listing the pods of plan %q: %w", probe.Name, err)
+		return nil, nil, false, fmt.Errorf("listing the pods of plan %q: %w", probe.Name, err)
 	}
 
 	changed := false
@@ -259,14 +313,15 @@ func (r *OSReconciler) probeNodes(ctx context.Context, config *upgrade.Config, n
 
 	if changed {
 		data, _ := json.Marshal(answers)
-		if err = cache.SetValue(ctx, namespace, key, string(data)); err != nil {
-			return nil, nil, fmt.Errorf("keeping the answers of the nodes: %w", err)
+		cache := &release.ManifestCache{Client: r.Client}
+		if err = cache.SetValue(ctx, releaseNN.Namespace, probeKey(releaseVersion), string(data)); err != nil {
+			return nil, nil, false, fmt.Errorf("keeping the answers of the nodes: %w", err)
 		}
 	}
 
-	stillMissing := missing()
+	stillMissing := unanswered(answers, nodes)
 	if len(stillMissing) == 0 {
-		return onTarget(), nil, nil
+		return answers, nil, false, nil
 	}
 
 	timeout := r.ProbeTimeout
@@ -274,19 +329,9 @@ func (r *OSReconciler) probeNodes(ctx context.Context, config *upgrade.Config, n
 		timeout = DefaultProbeTimeout
 	}
 	started, _ := time.Parse(time.RFC3339, existing.Annotations[probeStartedAnnotation])
-	if !started.IsZero() && r.now().Sub(started) < timeout {
-		return nil, &upgrade.PhaseStatus{
-			State: lifecyclev1alpha1.UpgradeInProgress,
-			Message: fmt.Sprintf("Asking the nodes which operating system image they run, before any of them is visited: %d of %d have answered",
-				len(nodes)-len(stillMissing), len(nodes)),
-		}, nil
-	}
+	timedOut := started.IsZero() || r.now().Sub(started) >= timeout
 
-	slices.Sort(stillMissing)
-	log.FromContext(ctx).Info("Nodes did not say which operating system image they run, they are upgraded as usual",
-		"nodes", strings.Join(stillMissing, ", "))
-
-	return onTarget(), nil, nil
+	return answers, stillMissing, timedOut, nil
 }
 
 func (r *OSReconciler) Phase() upgrade.Phase {
@@ -1096,6 +1141,8 @@ func rollout(config *upgrade.Config) plan.Rollout {
 		DrainTimeout:            config.DrainTimeout,
 		ControlPlaneConcurrency: config.ControlPlaneConcurrency,
 		RetryRequest:            config.RetryRequest,
+		Handoff:                 config.AgentHandoff,
+		HandoffTimeout:          config.AgentHandoffTimeout,
 	}
 }
 

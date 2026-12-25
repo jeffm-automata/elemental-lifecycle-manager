@@ -290,3 +290,38 @@ func TestRolloutOptionsAreValidated(t *testing.T) {
 	}())
 	expectRefused(t, err, "would take etcd below its quorum")
 }
+
+// C54: drain on for every node, drain off, and the two together.
+func TestDrainEveryNodeAndDisableDrainContradict(t *testing.T) {
+	ctx := context.Background()
+	nodes := []client.Object{controlPlaneNode("cp1"), pathNode("worker1", "v1.37.2+rke2r1"), pathNode("worker2", "v1.37.2+rke2r1")}
+
+	every := pathRelease("1.37.2-32.1-e3p.1", "")
+	every.Spec.DrainEveryNode = true
+	if _, err := validator(nodes...).ValidateCreate(ctx, every); err != nil {
+		t.Fatalf("drain every node, also the only control plane node of a 1 + 2 cluster, must be accepted: %v", err)
+	}
+
+	off := pathRelease("1.37.2-32.1-e3p.1", "")
+	off.Spec.DisableDrain = true
+	if _, err := validator(nodes...).ValidateCreate(ctx, off); err != nil {
+		t.Fatalf("drain off must be accepted: %v", err)
+	}
+
+	both := every.DeepCopy()
+	both.Spec.DisableDrain = true
+	_, err := validator(nodes...).ValidateCreate(ctx, both)
+	expectRefused(t, err, "drainEveryNode and disableDrain contradict each other")
+
+	update := both.DeepCopy()
+	update.Status = pathRelease("x", "1.37.2-30.1-e3p.10").Status
+	_, err = validator(nodes...).ValidateUpdate(ctx, pathRelease("1.37.2-30.1-e3p.10", "1.37.2-30.1-e3p.10"), update)
+	expectRefused(t, err, "drainEveryNode and disableDrain contradict each other")
+
+	// At the applied version only the component configuration may change; the drain is a rollout option.
+	same := pathRelease("1.37.2-30.1-e3p.10", "1.37.2-30.1-e3p.10")
+	changed := same.DeepCopy()
+	changed.Spec.DrainEveryNode = true
+	_, err = validator(nodes...).ValidateUpdate(ctx, same, changed)
+	expectRefused(t, err, "must come with an increment of the version")
+}

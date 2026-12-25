@@ -114,6 +114,11 @@ type Rollout struct {
 	ControlPlaneConcurrency int64
 	// RetryRequest is the retry request of the Release, recorded on the Plan.
 	RetryRequest string
+	// Handoff selects the pods that are evicted from a node that is cordoned and not drained, before its upgrade
+	// job reboots or restarts it (see AgentHandoff). Nil: such a node is only cordoned.
+	Handoff *metav1.LabelSelector
+	// HandoffTimeout bounds the evictions of Handoff. Zero means DefaultHandoffTimeout.
+	HandoffTimeout time.Duration
 }
 
 // Apply sets the rollout options on a plan that one of the builders of this package has returned.
@@ -133,6 +138,10 @@ func (r Rollout) Apply(p *upgradecattlev1.Plan, controlPlane bool) {
 
 	if controlPlane && r.ControlPlaneConcurrency > 1 {
 		p.Spec.Concurrency = r.ControlPlaneConcurrency
+	}
+
+	if r.Handoff != nil && p.Spec.Drain == nil && p.Spec.Cordon {
+		agentHandoff(p, r.Handoff, r.HandoffTimeout)
 	}
 
 	if r.RetryRequest != "" {

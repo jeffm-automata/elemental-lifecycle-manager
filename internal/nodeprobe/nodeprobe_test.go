@@ -97,3 +97,61 @@ func TestParseAndSameImage(t *testing.T) {
 		t.Error("SameImage compares references without their scheme and never matches an empty one")
 	}
 }
+
+// C54: the release a node was installed from, for the check of the first Release of a cluster.
+func TestReleaseManifest(t *testing.T) {
+	const (
+		image  = "registry.example.com:5000/e3p/base-os-kernel-default:16.1-79.18-e3p.1"
+		marked = "releaseManifest: oci://registry.example.com/beta/uc/rke2/rke2-manifest:1.37.1-17.1\n" +
+			"osImage: " + image + "\n"
+	)
+
+	t.Run("a fresh node names the release manifest of its marker, and where it was installed from", func(t *testing.T) {
+		got := Read(host(t, freshDeployment, marked))
+		want := Result{OSImage: image, Source: "marker", ReleaseManifest: "registry.example.com/beta/uc/rke2/rke2-manifest:1.37.1-17.1"}
+		if got != want {
+			t.Fatalf("got %+v", got)
+		}
+		repo, version, ok := got.InstalledFrom()
+		if !ok || repo != "registry.example.com/beta/uc/rke2/rke2-manifest" || version != "1.37.1-17.1" {
+			t.Errorf("InstalledFrom: %q %q %v", repo, version, ok)
+		}
+	})
+
+	t.Run("an upgraded node reports the marker's manifest, but does not say it was installed from it", func(t *testing.T) {
+		got := Read(host(t, upgradedDeployment, marked))
+		if got.Source != "deployment" || got.ReleaseManifest == "" {
+			t.Fatalf("got %+v", got)
+		}
+		if _, _, ok := got.InstalledFrom(); ok {
+			t.Error("a node that was upgraded does not run its installation any more")
+		}
+	})
+
+	t.Run("a marker without a manifest, an error and references without a tag tell nothing", func(t *testing.T) {
+		if got := Read(host(t, freshDeployment, marker)); got.ReleaseManifest != "" {
+			t.Errorf("got %+v", got)
+		}
+		for _, r := range []Result{
+			{Source: "marker", ReleaseManifest: "reg:5000/rke2-manifest"},
+			{Source: "marker", ReleaseManifest: "reg/rke2-manifest:"},
+			{Source: "marker", ReleaseManifest: "reg/rke2-manifest:1.0", Error: "x"},
+			{Source: "marker"},
+		} {
+			if _, _, ok := r.InstalledFrom(); ok {
+				t.Errorf("%+v must not tell", r)
+			}
+		}
+		repo, version, ok := Result{Source: "marker", ReleaseManifest: "reg:5000/e3p/rke2-manifest:1.37.2-42.1-e3p.5@sha256:abc"}.InstalledFrom()
+		if !ok || repo != "reg:5000/e3p/rke2-manifest" || version != "1.37.2-42.1-e3p.5" {
+			t.Errorf("a registry port and a digest: %q %q %v", repo, version, ok)
+		}
+	})
+
+	t.Run("the answer keeps the manifest through Parse", func(t *testing.T) {
+		got, ok := Parse(`{"osImage":"reg/os:1","source":"marker","releaseManifest":"reg/rke2-manifest:1.0"}`)
+		if !ok || got.ReleaseManifest != "reg/rke2-manifest:1.0" {
+			t.Errorf("got %+v %v", got, ok)
+		}
+	})
+}

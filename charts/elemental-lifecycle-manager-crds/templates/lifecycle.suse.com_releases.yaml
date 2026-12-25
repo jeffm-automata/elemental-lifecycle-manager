@@ -111,6 +111,14 @@ spec:
                 description: DisableDrain specifies whether nodes drain should be
                   disabled.
                 type: boolean
+              drainEveryNode:
+                description: |-
+                  DrainEveryNode drains also the node of a role that has only one node: the only control plane node of a
+                  cluster, or its only worker node. Without it such a node is cordoned and not drained, because its
+                  workloads may have nowhere else to run; its pods are then stopped by the reboot. With it every pod that
+                  a drain moves is evicted before its node is rebooted, and the other nodes must have room for them.
+                  It can not be combined with disableDrain.
+                type: boolean
               drainTimeout:
                 description: |-
                   DrainTimeout specifies how long a node is given to evict its workloads before its upgrade job is failed,

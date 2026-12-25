@@ -111,6 +111,12 @@ type ReleaseReconciler struct {
 	// of a release in one visit instead of two. Off by default.
 	OnePassUpgrade bool
 
+	// AgentHandoff selects the pods that are evicted from a node that is cordoned and not drained, before its
+	// upgrade job reboots or restarts it: Rancher's cluster agent by default (plan.DefaultHandoffSelector).
+	// Nil switches the handoff off. AgentHandoffTimeout bounds those evictions; zero means the default.
+	AgentHandoff        *metav1.LabelSelector
+	AgentHandoffTimeout time.Duration
+
 	// Preflight makes the checks that run before an upgrade changes anything. Optional: without it an upgrade
 	// starts unchecked, as it did before the checks existed.
 	Preflight PreflightRunner
@@ -794,6 +800,11 @@ func (r *ReleaseReconciler) parseDrainOpts(ctx context.Context, release *lifecyc
 		return &upgrade.DrainOpts{ControlPlane: false, Worker: false}, nil
 	}
 
+	if release.Spec.DrainEveryNode {
+		// Asked for: a role with a single node is drained as well. The webhook refuses it together with disableDrain.
+		return &upgrade.DrainOpts{ControlPlane: true, Worker: true}, nil
+	}
+
 	nodeList := &corev1.NodeList{}
 	if err := r.List(ctx, nodeList); err != nil {
 		return nil, fmt.Errorf("listing nodes: %w", err)
@@ -861,6 +872,7 @@ func (r *ReleaseReconciler) parseUpgradeConfig(ctx context.Context, manifest *re
 		return nil, err
 	}
 	config.OnePass = r.OnePassUpgrade
+	config.AgentHandoff, config.AgentHandoffTimeout = r.AgentHandoff, r.AgentHandoffTimeout
 
 	return config, nil
 }

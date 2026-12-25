@@ -56,6 +56,11 @@ type Result struct {
 	// upgraded at least once) or "marker" (a freshly installed system: the release marker that the image
 	// build recorded). Empty when OSImage is.
 	Source string `json:"source,omitempty"`
+	// ReleaseManifest is the release manifest that the release marker of the running system names, without a
+	// scheme, e.g. "registry.example.com/rke2-manifest:1.37.2-42.1": the release the system was built from.
+	// Empty when the marker does not exist or names none. It tells which release a node was installed from as long
+	// as Source is "marker", that is until its first upgrade.
+	ReleaseManifest string `json:"releaseManifest,omitempty"`
 	// Error says why nothing could be read. A node that does not answer is upgraded as before.
 	Error string `json:"error,omitempty"`
 }
@@ -63,33 +68,64 @@ type Result struct {
 var (
 	uriLine    = regexp.MustCompile(`(?m)^\s*uri:\s*["']?([^"'\s]+)["']?\s*$`)
 	markerLine = regexp.MustCompile(`(?m)^osImage:\s*["']?([^"'\s]+)["']?\s*$`)
+	// manifestLine is the release manifest in the release marker.
+	manifestLine = regexp.MustCompile(`(?m)^releaseManifest:\s*["']?([^"'\s]+)["']?\s*$`)
 )
 
 // Read reads the answer below the given root of the host's filesystem. It follows the rule of the upgrade job
 // (templates/os-upgrade.sh.tpl): a deployment that refers to an OCI image tells the image; a deployment
 // that does not (a fresh installation from a raw image) leaves it to the release marker.
+//
+// The release manifest that the marker names is reported in every case in which the marker can be read.
 func Read(hostRoot string) Result {
+	marker, markerErr := os.ReadFile(filepath.Join(hostRoot, releaseMarker))
+	manifest := ""
+	if markerErr == nil {
+		if match := manifestLine.FindStringSubmatch(string(marker)); match != nil {
+			manifest = strings.TrimPrefix(match[1], "oci://")
+		}
+	}
+
 	deployment, err := os.ReadFile(filepath.Join(hostRoot, deploymentFile))
 	if err != nil {
-		return Result{Error: fmt.Sprintf("reading %s: %v", deploymentFile, err)}
+		return Result{Error: fmt.Sprintf("reading %s: %v", deploymentFile, err), ReleaseManifest: manifest}
 	}
 
 	for _, match := range uriLine.FindAllStringSubmatch(string(deployment), -1) {
 		if image, ok := strings.CutPrefix(match[1], "oci://"); ok {
-			return Result{OSImage: image, Source: "deployment"}
+			return Result{OSImage: image, Source: "deployment", ReleaseManifest: manifest}
 		}
 	}
 
-	marker, err := os.ReadFile(filepath.Join(hostRoot, releaseMarker))
-	if err != nil {
-		return Result{Error: fmt.Sprintf("the system was not deployed from an OCI image and %s can not be read: %v", releaseMarker, err)}
+	if markerErr != nil {
+		return Result{Error: fmt.Sprintf("the system was not deployed from an OCI image and %s can not be read: %v", releaseMarker, markerErr)}
 	}
 
 	if match := markerLine.FindStringSubmatch(string(marker)); match != nil {
-		return Result{OSImage: strings.TrimPrefix(match[1], "oci://"), Source: "marker"}
+		return Result{OSImage: strings.TrimPrefix(match[1], "oci://"), Source: "marker", ReleaseManifest: manifest}
 	}
 
-	return Result{Error: releaseMarker + " names no operating system image"}
+	return Result{Error: releaseMarker + " names no operating system image", ReleaseManifest: manifest}
+}
+
+// InstalledFrom returns the release manifest repository and the version that a node was installed from, when
+// its answer tells: the node still runs its installation (Source "marker") and the marker names a manifest.
+func (r Result) InstalledFrom() (repository, version string, ok bool) {
+	if r.Error != "" || r.Source != "marker" || r.ReleaseManifest == "" {
+		return "", "", false
+	}
+
+	ref := strings.TrimPrefix(r.ReleaseManifest, "oci://")
+	if at := strings.Index(ref, "@"); at >= 0 {
+		ref = ref[:at]
+	}
+	slash := strings.LastIndex(ref, "/")
+	colon := strings.LastIndex(ref, ":")
+	if colon <= slash || colon == len(ref)-1 {
+		return "", "", false
+	}
+
+	return ref[:colon], ref[colon+1:], true
 }
 
 // Run is the probe as the plan starts it: it writes the answer as the termination message of the container

@@ -18,6 +18,7 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"flag"
 	"os"
@@ -29,7 +30,10 @@ import (
 	"k8s.io/client-go/discovery"
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -46,6 +50,7 @@ import (
 	"github.com/suse/elemental-lifecycle-manager/internal/controller"
 	"github.com/suse/elemental-lifecycle-manager/internal/helm"
 	"github.com/suse/elemental-lifecycle-manager/internal/nodeprobe"
+	"github.com/suse/elemental-lifecycle-manager/internal/plan"
 	"github.com/suse/elemental-lifecycle-manager/internal/preflight"
 	"github.com/suse/elemental-lifecycle-manager/internal/release"
 	"github.com/suse/elemental-lifecycle-manager/internal/upgrade"
@@ -238,9 +243,27 @@ func main() {
 	}
 
 	// The checks before an upgrade are on unless they are switched off.
+	agentHandoff, err := plan.ParseHandoffSelector(os.Getenv("ELEMENTAL_AGENT_HANDOFF"))
+	if err != nil {
+		setupLog.Error(err, "ELEMENTAL_AGENT_HANDOFF is ignored, the default selector is used")
+		agentHandoff, _ = plan.ParseHandoffSelector("")
+	}
+	agentHandoffTimeout, err := plan.ParseHandoffTimeout(os.Getenv("ELEMENTAL_AGENT_HANDOFF_TIMEOUT"))
+	if err != nil {
+		setupLog.Error(err, "ELEMENTAL_AGENT_HANDOFF_TIMEOUT is ignored")
+		agentHandoffTimeout = plan.DefaultHandoffTimeout
+	}
+	if agentHandoff == nil {
+		setupLog.Info("A node that is cordoned and not drained keeps all its pods until its upgrade job reboots it")
+	} else {
+		setupLog.Info("Pods are evicted from a node that is cordoned and not drained before its upgrade job reboots it",
+			"selector", metav1.FormatLabelSelector(agentHandoff), "timeout", agentHandoffTimeout.String())
+	}
+
 	var preflightRunner controller.PreflightRunner
+	var checker *preflight.Checker
 	if enabled, err := strconv.ParseBool(os.Getenv("ELEMENTAL_PREFLIGHT")); err != nil || enabled {
-		checker := &preflight.Checker{
+		checker = &preflight.Checker{
 			Client:         mgr.GetClient(),
 			ReadFacts:      release.ReadFacts,
 			ImageReachable: release.ImageReachable,
@@ -281,6 +304,15 @@ func main() {
 	}
 	// The role of the Lifecycle Manager lets it list pods, not watch them: no cache.
 	osReconciler.PodReader = mgr.GetAPIReader()
+	if checker != nil && osReconciler.ProbeImage != "" {
+		// The first Release of a cluster: the checks ask the nodes which release they were installed from, with the
+		// probe the operating system phase uses (one probe for both).
+		checker.AskNodes = func(ctx context.Context, rel *lifecyclev1alpha1.Release,
+			nodes []corev1.Node) (map[string]nodeprobe.Result, []string, bool, error) {
+			key := types.NamespacedName{Name: rel.Name, Namespace: rel.Namespace}
+			return osReconciler.AskNodes(ctx, key, rel.Spec.Version, nodes)
+		}
+	}
 	kubernetesReconciler := reconcilers.NewKubernetesReconciler(k8sClient, sucPlanReconciler, packagedComponentsHandler)
 	// Replicas of some Deployments (by default the Rancher cluster agent, which does not exist without Rancher) are
 	// kept from all running on the node that is upgraded. "none" switches it off.
@@ -292,16 +324,18 @@ func main() {
 	kubernetesReconciler.RemovePlansWhenDone = osReconciler.ProbeImage != ""
 
 	if err := (&controller.ReleaseReconciler{
-		Client:             mgr.GetClient(),
-		Scheme:             mgr.GetScheme(),
-		RetrieveManifest:   release.RetrieveManifest,
-		AutoUpgradeHandler: lcmHelmReconciler,
-		ChartVersion:       os.Getenv("LCM_CHART_VERSION"),
-		HelmClient:         helmClient,
-		Recorder:           mgr.GetEventRecorder("elemental-lifecycle-manager"),
-		OnePassUpgrade:     onePassUpgrade,
-		Preflight:          preflightRunner,
-		Attempts:           attempts,
+		Client:              mgr.GetClient(),
+		Scheme:              mgr.GetScheme(),
+		RetrieveManifest:    release.RetrieveManifest,
+		AutoUpgradeHandler:  lcmHelmReconciler,
+		ChartVersion:        os.Getenv("LCM_CHART_VERSION"),
+		HelmClient:          helmClient,
+		Recorder:            mgr.GetEventRecorder("elemental-lifecycle-manager"),
+		OnePassUpgrade:      onePassUpgrade,
+		AgentHandoff:        agentHandoff,
+		AgentHandoffTimeout: agentHandoffTimeout,
+		Preflight:           preflightRunner,
+		Attempts:            attempts,
 		Pipeline: upgrade.NewPipeline(
 			priorityHelmReconciler,
 			osReconciler,

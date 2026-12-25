@@ -153,6 +153,23 @@ spread:
   deployments: null
   wait: null
 
+# Pods that are moved off a node that is cordoned and not drained, before its upgrade job reboots or restarts it.
+# Such a node is the only node of its role (the only worker of a 3 + 1 cluster, the only control plane node of a
+# 1 + 2 cluster) or any node when the Release sets disableDrain. Its cordon becomes a drain limited to these pods:
+# they are evicted (a PodDisruptionBudget is respected) and their Deployment starts them on other nodes first.
+# Nothing else is evicted. On a cluster without such pods (no Rancher) the node is only cordoned, as before.
+#
+# selector: a label selector; empty (null) keeps the controller's default "app=cattle-cluster-agent" (Rancher's
+# cluster agent); "none" switches the handoff off.
+# timeout: how long the evictions may take, a Go duration of at least 30s; empty (null) keeps the default of 3m. A
+# PodDisruptionBudget that allows no eviction for that long fails the job, which SUC then starts again.
+#
+# CARRIED BUILD (0.3.1-e3p.21, C54): new. In lab run L29 Rancher showed the cluster unavailable for 35 to 40 s at
+# the reboot of the only worker, which ran one of the two agents and was cordoned, not drained.
+agentHandoff:
+  selector: null
+  timeout: null
+
 extraArgs: []
 extraEnv: []
 extraVolumes: []

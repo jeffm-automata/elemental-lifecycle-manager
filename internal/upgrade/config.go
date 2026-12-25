@@ -29,6 +29,7 @@ import (
 	"github.com/suse/elemental/v3/pkg/manifest/api"
 	"github.com/suse/elemental/v3/pkg/manifest/resolver"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -66,6 +67,12 @@ type Config struct {
 	// RetryRequest is the value of the retry request annotation of the Release. A value that a given up plan
 	// has not seen starts its retries again.
 	RetryRequest string
+	// AgentHandoff selects the pods that are evicted from a node that is cordoned and not drained before its
+	// upgrade job reboots or restarts it (plan.Rollout.Handoff). Nil: such nodes are only cordoned. It is a setting
+	// of the Lifecycle Manager, not of the Release.
+	AgentHandoff *metav1.LabelSelector
+	// AgentHandoffTimeout bounds the evictions of AgentHandoff. Zero means plan.DefaultHandoffTimeout.
+	AgentHandoffTimeout time.Duration
 	// OS contains all upgrade configurations related to the target operating system.
 	OS *OSConfig
 	// Kubernetes contains all upgrade configurations related to the target Kubernetes distribution.

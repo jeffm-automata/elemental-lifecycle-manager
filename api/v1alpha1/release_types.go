@@ -89,6 +89,10 @@ const (
 	PreflightCheckRegistryReachable = "RegistryReachable"
 	// PreflightCheckNodeDiskSpace: no node reports disk pressure, and every node has the required free space.
 	PreflightCheckNodeDiskSpace = "NodeDiskSpace"
+	// PreflightCheckInstalledRelease: only for the first Release of a cluster, which has no applied release to
+	// compare with. The target is not older than, and of the same line as, the release that the nodes were
+	// installed from (their release marker, read by the node probe).
+	PreflightCheckInstalledRelease = "InstalledRelease"
 )
 
 // PreflightCheckState is the outcome of one check.
@@ -165,6 +169,13 @@ type ReleaseSpec struct {
 	// DisableDrain specifies whether nodes drain should be disabled.
 	// +optional
 	DisableDrain bool `json:"disableDrain"`
+	// DrainEveryNode drains also the node of a role that has only one node: the only control plane node of a
+	// cluster, or its only worker node. Without it such a node is cordoned and not drained, because its
+	// workloads may have nowhere else to run; its pods are then stopped by the reboot. With it every pod that
+	// a drain moves is evicted before its node is rebooted, and the other nodes must have room for them.
+	// It can not be combined with disableDrain.
+	// +optional
+	DrainEveryNode bool `json:"drainEveryNode,omitempty"`
 	// WorkerConcurrency specifies the maximum number of worker nodes that are
 	// upgraded at the same time during the operating system and Kubernetes upgrade phases.
 	// Control plane nodes are always upgraded one at a time.

@@ -102,6 +102,22 @@ spec:
             - name: ELEMENTAL_AGENT_HANDOFF_TIMEOUT
               value: {{ .Values.agentHandoff.timeout | toString | quote }}
             {{- end }}
+            {{- if not (kindIs "invalid" .Values.osTrial.enabled) }}
+            - name: ELEMENTAL_OS_TRIAL
+              value: {{ .Values.osTrial.enabled | toString | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" .Values.osTrial.timeout) }}
+            - name: ELEMENTAL_OS_TRIAL_TIMEOUT
+              value: {{ .Values.osTrial.timeout | toString | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" .Values.osTrial.stable) }}
+            - name: ELEMENTAL_OS_TRIAL_STABLE
+              value: {{ .Values.osTrial.stable | toString | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" .Values.osTrial.healthCommand) }}
+            - name: ELEMENTAL_OS_TRIAL_HEALTH
+              value: {{ .Values.osTrial.healthCommand | toString | quote }}
+            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

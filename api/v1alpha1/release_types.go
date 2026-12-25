@@ -305,6 +305,25 @@ type FailedAttempt struct {
 	At *metav1.Time `json:"at,omitempty"`
 }
 
+// TrialFallback is a node whose new operating system snapshot was booted on trial and did not prove healthy: the boot
+// assessment of the tool rebooted it into the snapshot it ran before, without help. The upgrade stops there; the node
+// keeps running its previous operating system and the nodes that were not upgraded yet are left as they are.
+type TrialFallback struct {
+	// Node is the node that fell back.
+	Node string `json:"node"`
+	// Phase is the upgrade phase in which the node fell back ("OS").
+	Phase string `json:"phase"`
+	// Plan is the plan of the system upgrade controller whose job upgraded the node.
+	Plan string `json:"plan"`
+	// Message is what the node reported: the OS image that was tried, the snapshot it is back on and why the boot
+	// assessment gave the trial up, shortened.
+	// +optional
+	Message string `json:"message,omitempty"`
+	// At is when the fallback was reported.
+	// +optional
+	At *metav1.Time `json:"at,omitempty"`
+}
+
 // ReleaseProgress says how far the upgrade to spec.version has come.
 //
 // Percent is computed in one way: every node counts two steps (its operating system and its Kubernetes
@@ -381,6 +400,11 @@ type ReleaseStatus struct {
 	// attempt failed on is kept here. The list belongs to the generation of the Release.
 	// +optional
 	FailedAttempts []FailedAttempt `json:"failedAttempts,omitempty"`
+	// TrialFallbacks names the nodes that fell back from the trial boot of their new operating system to the snapshot
+	// they ran before, with the phase. Such a node stops the upgrade (the phase is Failed). The list belongs to the
+	// generation of the Release.
+	// +optional
+	TrialFallbacks []TrialFallback `json:"trialFallbacks,omitempty"`
 	// ObservedGeneration is the latest generation observed by the controller. Meant for internal use only.
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 }

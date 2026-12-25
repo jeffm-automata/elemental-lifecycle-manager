@@ -493,16 +493,20 @@ func parseUpgradeScriptFor(osImage string, onePass bool) (string, error) {
 	}
 
 	data := struct {
-		FetchRemote         bool
-		OnePass             bool
-		OSImage             string
-		OSImageRepo         string
-		OSImageVersion      string
-		StopAndRebootScript string
+		FetchRemote           bool
+		OnePass               bool
+		OSImage               string
+		OSImageRepo           string
+		OSImageVersion        string
+		StopAndRebootScript   string
+		TrialFallbackExitCode int
+		TrialFallbackPrefix   string
 	}{
-		FetchRemote:         fetchRemote(),
-		OnePass:             onePass,
-		StopAndRebootScript: stopAndRebootScript,
+		TrialFallbackExitCode: TrialFallbackExitCode,
+		TrialFallbackPrefix:   TrialFallbackPrefix,
+		FetchRemote:           fetchRemote(),
+		OnePass:               onePass,
+		StopAndRebootScript:   stopAndRebootScript,
 		// The release marker of a freshly installed system names the OS image exactly
 		// as the release manifest does, so the reference is passed on unmodified.
 		OSImage:        osImage,

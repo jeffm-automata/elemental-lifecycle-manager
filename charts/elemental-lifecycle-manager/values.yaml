@@ -170,6 +170,26 @@ agentHandoff:
   selector: null
   timeout: null
 
+# Trial boot of the OS upgrade (ELEMENTAL_OS_TRIAL*). Where the tool of the release's OS image can boot a snapshot on
+# trial, the OS plans upgrade a node with 'elemental3ctl upgrade --trial': the new snapshot is booted once and kept
+# (confirmed) only when the node is healthy again; otherwise the tool's boot assessment reboots the node into the
+# snapshot it ran before, without help. The next node is taken only once the trial is confirmed. A node that fell back
+# is named in the Release (status.trialFallbacks, with the phase), its phase fails and the upgrade stops there; its job
+# does not upgrade it again. A tool that cannot boot on trial (published OS images up to now) upgrades as before.
+#
+# enabled: null keeps the default (true); false upgrades without a trial boot.
+# timeout: seconds the new snapshot has to become healthy (null: 900); stable: seconds the check must hold (null: 60).
+# healthCommand: a command for /bin/sh -c on the node whose exit code 0 means healthy; null keeps the default: the
+# rke2 service is active, the kubelet answers on 127.0.0.1:10248 and the API server reports the node Ready (read with
+# the kubelet's own credentials).
+#
+# CARRIED BUILD (0.3.1-e3p.23, C58): new.
+osTrial:
+  enabled: null
+  timeout: null
+  stable: null
+  healthCommand: null
+
 extraArgs: []
 extraEnv: []
 extraVolumes: []

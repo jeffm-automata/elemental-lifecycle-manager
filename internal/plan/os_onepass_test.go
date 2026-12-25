@@ -91,10 +91,10 @@ var _ = Describe("OS plans that upgrade Kubernetes in the same pass", func() {
 
 			Expect(cp.Spec.Upgrade.Args).To(HaveLen(1))
 			script := cp.Spec.Upgrade.Args[0]
-			Expect(script).To(ContainSubstring(`if ! upgrader "$INCOMING"; then`))
+			Expect(script).To(ContainSubstring(`if ! os_upgrade; then`))
 			Expect(script).To(ContainSubstring("if ! install_staged_kubernetes; then"))
 			// The binary is installed after the OS upgrade and before the reboot, and nothing follows the reboot but the wait.
-			Expect(strings.Index(script, `if ! upgrader "$INCOMING"`)).To(BeNumerically("<", strings.Index(script, "if ! install_staged_kubernetes")))
+			Expect(strings.Index(script, `if ! os_upgrade`)).To(BeNumerically("<", strings.Index(script, "if ! install_staged_kubernetes")))
 			Expect(strings.Index(script, "if ! install_staged_kubernetes")).To(BeNumerically("<", strings.Index(script, "\nreboot_node\n")))
 			Expect(script).To(HaveSuffix("exit 1\n"))
 		})
@@ -116,7 +116,7 @@ var _ = Describe("OS plans that upgrade Kubernetes in the same pass", func() {
 			Expect(plain).ToNot(ContainSubstring("KUBERNETES_MARKER"))
 			// The reboot is the same in both (R3FIX2): through the unit that stops Kubernetes first, and the step does not
 			// report success after it has asked for the reboot.
-			Expect(plain).To(ContainSubstring("upgrader \"$INCOMING\"; then\n"))
+			Expect(plain).To(ContainSubstring("if ! os_upgrade; then\n"))
 			Expect(plain).To(HaveSuffix("reboot_node\n\n" + rebootWaitTail))
 		})
 	})

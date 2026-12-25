@@ -322,6 +322,22 @@ func main() {
 	}
 	// Standing plans are only needed while nobody asks a new machine what it runs.
 	kubernetesReconciler.RemovePlansWhenDone = osReconciler.ProbeImage != ""
+	// The OS plans upgrade with the tool's trial boot unless it is switched off (C58). A node whose new snapshot does
+	// not become healthy falls back to the snapshot it ran before by itself, and the upgrade stops there.
+	osUpgrade, err := plan.ParseOSTrial(os.Getenv)
+	if err != nil {
+		setupLog.Error(err, "the trial boot settings are ignored, the defaults are used")
+		osUpgrade = plan.OSUpgrade{Trial: true}
+	}
+	if osUpgrade.Trial {
+		setupLog.Info("OS upgrades boot the new snapshot on trial where the tool of the OS image can, "+
+			"and keep it once the node is Ready",
+			"timeoutSeconds", osUpgrade.TrialTimeout, "stableSeconds", osUpgrade.TrialStable,
+			"ownHealthCheck", osUpgrade.TrialHealth != "")
+	} else {
+		setupLog.Info("OS upgrades boot the new snapshot without a trial (ELEMENTAL_OS_TRIAL=false)")
+	}
+
 	// The Replace strategy counts a node as replaced only when it also runs the image of the release (L49).
 	if osReconciler.ProbeImage != "" {
 		kubernetesReconciler.Ask = osReconciler.AskNodes
@@ -338,6 +354,7 @@ func main() {
 		OnePassUpgrade:      onePassUpgrade,
 		AgentHandoff:        agentHandoff,
 		AgentHandoffTimeout: agentHandoffTimeout,
+		OSUpgrade:           osUpgrade,
 		Preflight:           preflightRunner,
 		NodesAsked:          osReconciler.ProbeImage != "",
 		Attempts:            attempts,

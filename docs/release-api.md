@@ -102,3 +102,20 @@ Component configuration is applied with a release version upgrade, and it can be
 | `status.version`    | The last release version to which the environment state was successfully upgraded.      | 
 | `spec.conditions`   | Information about the state of the currently running upgrade process.                   | 
 | `spec.disableDrain` | The latest resource generation observed by the controller. Meant for internal use only. |
+| `status.trialFallbacks` | Nodes that fell back from the trial boot of their new operating system to the snapshot they ran before: node, phase, plan, what the node reported, when. Such a node fails its phase and the upgrade stops there (see "Trial boot of the OS upgrade"). |
+
+### Trial boot of the OS upgrade
+
+Where the tool of the release's OS image can boot a snapshot on trial (`elemental3ctl upgrade --trial`), the OS plans
+upgrade a node with it: the new snapshot is booted once and kept only when the node is healthy again (the rke2
+service is active, the kubelet answers and the API server reports the node Ready); otherwise the tool's boot
+assessment reboots the node into the snapshot it ran before, without help. The upgrade job of a node that runs the
+target on trial waits until the trial is confirmed, so the next node is taken only then. The job of a node that fell
+back does not upgrade it again: it ends with exit code 3 and a termination message that starts with
+`ELEMENTAL-TRIAL-FALLBACK:`; the Lifecycle Manager names the node and the phase in `status.trialFallbacks`, fails the
+phase and does not retry the plan. Chart values `osTrial.enabled` (default true), `osTrial.timeout` (900 s),
+`osTrial.stable` (60 s), `osTrial.healthCommand`. A tool that cannot boot on trial upgrades as before.
+
+The OS plans also pass the release manifest of the Release to the tool (`ELEMENTAL_UPGRADE_RELEASE_MANIFEST`); a tool
+that knows `upgrade --release-manifest` records it in the release marker (`/etc/elemental/release.yaml`) of the new
+snapshot, so an upgraded node still tells which release it runs (node probe, pre-flight check `InstalledRelease`).

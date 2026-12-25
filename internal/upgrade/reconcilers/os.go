@@ -1123,6 +1123,8 @@ func (r *OSReconciler) preparePlans(ctx context.Context, config *upgrade.Config,
 
 	rollout(config).Apply(cpPlan, true)
 	rollout(config).Apply(wkPlan, false)
+	osUpgrade(config).Apply(cpPlan)
+	osUpgrade(config).Apply(wkPlan)
 	plan.ExcludeNodes(cpPlan, exclude)
 	plan.ExcludeNodes(wkPlan, exclude)
 
@@ -1149,6 +1151,18 @@ func rollout(config *upgrade.Config) plan.Rollout {
 		RetryRequest:            config.RetryRequest,
 		Handoff:                 config.AgentHandoff,
 		HandoffTimeout:          config.AgentHandoffTimeout,
+	}
+}
+
+// osUpgrade returns what the upgrade step of the OS plans is told besides the OS image: the release manifest (for the
+// release marker of the new snapshot) and the trial boot settings.
+func osUpgrade(config *upgrade.Config) plan.OSUpgrade {
+	return plan.OSUpgrade{
+		ReleaseManifest: config.ReleaseManifest,
+		Trial:           config.OSTrial,
+		TrialTimeout:    config.OSTrialTimeout,
+		TrialStable:     config.OSTrialStable,
+		TrialHealth:     config.OSTrialHealth,
 	}
 }
 

@@ -155,3 +155,55 @@ func TestReleaseManifest(t *testing.T) {
 		}
 	})
 }
+
+// C58: a node upgraded by a tool that records the release it installs still tells which release it runs (L51 defect L1).
+func TestReleaseOfAnUpgradedNode(t *testing.T) {
+	const (
+		image    = "192.168.123.232:5000/e3p/base-os-kernel-default:16.1-79.18-e3p.1"
+		upgraded = "# self-generated content, do not edit\n\nreleaseManifest: oci://192.168.123.232:5000/e3p/rke2-manifest:1.37.2-42.1-e3p.8\n" +
+			"osImage: " + image + "\n"
+	)
+
+	t.Run("the marker that the upgrade wrote names the image of the deployment: it tells the release", func(t *testing.T) {
+		got := Read(host(t, upgradedDeployment, upgraded))
+		want := Result{OSImage: image, Source: "deployment", ReleaseManifest: "192.168.123.232:5000/e3p/rke2-manifest:1.37.2-42.1-e3p.8", MarkerCurrent: true}
+		if got != want {
+			t.Fatalf("got %+v", got)
+		}
+		repo, version, ok := got.InstalledFrom()
+		if !ok || repo != "192.168.123.232:5000/e3p/rke2-manifest" || version != "1.37.2-42.1-e3p.8" {
+			t.Errorf("InstalledFrom: %q %q %v", repo, version, ok)
+		}
+	})
+
+	t.Run("a marker of another image describes an earlier snapshot and tells nothing", func(t *testing.T) {
+		stale := strings.Replace(upgraded, "16.1-79.18-e3p.1", "16.1-79.18-e3p.0", 1)
+		got := Read(host(t, upgradedDeployment, stale))
+		if got.MarkerCurrent {
+			t.Fatalf("got %+v", got)
+		}
+		if _, _, ok := got.InstalledFrom(); ok {
+			t.Error("a stale marker must not tell")
+		}
+	})
+
+	t.Run("an upgraded node without a marker (an older tool) does not say, as before", func(t *testing.T) {
+		got := Read(host(t, upgradedDeployment, ""))
+		if got != (Result{OSImage: image, Source: "deployment"}) {
+			t.Fatalf("got %+v", got)
+		}
+		if _, _, ok := got.InstalledFrom(); ok {
+			t.Error("no marker, no release")
+		}
+	})
+
+	t.Run("the answer keeps the flag through Parse", func(t *testing.T) {
+		got, ok := Parse(`{"osImage":"reg/os:1","source":"deployment","releaseManifest":"reg/rke2-manifest:1.0","markerCurrent":true}`)
+		if !ok || !got.MarkerCurrent {
+			t.Fatalf("got %+v %v", got, ok)
+		}
+		if _, version, ok := got.InstalledFrom(); !ok || version != "1.0" {
+			t.Errorf("InstalledFrom: %q %v", version, ok)
+		}
+	})
+}

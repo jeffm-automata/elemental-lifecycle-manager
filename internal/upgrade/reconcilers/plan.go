@@ -138,6 +138,20 @@ func (p *SUCPlanReconciler) Reconcile(ctx context.Context, desired *upgradecattl
 		if result.Status.State == lifecyclev1alpha1.UpgradeInProgress {
 			result.Status.Message += describeAttempts(failed, plan.Status.Applying)
 		}
+
+		// A node that fell back from the trial boot of its new operating system stops the upgrade: the plan is not
+		// retried, the phase fails with the node, and no later plan or phase starts. The node runs the system it ran
+		// before; its job does not upgrade it again.
+		if fallen := trialFallbacks(failed); len(fallen) > 0 {
+			result.Status = &upgrade.PhaseStatus{
+				State:   lifecyclev1alpha1.UpgradeFailed,
+				Message: describeFallbacks(plan.Name, fallen),
+			}
+			if note, err := p.describeFailedNodes(ctx, plan); err == nil {
+				result.Status.Message += note
+			}
+			return result, nil
+		}
 	}
 
 	switch result.Status.State {
@@ -411,9 +425,10 @@ func podAttempts(pod *corev1.Pod, planName string) (attempts []lifecyclev1alpha1
 		}
 		attempts = append(attempts, attempt)
 
-		// The step itself ends with 1 and says why. Everything else is the step not having ended by itself: 255
-		// with reason Unknown (the kubelet no longer finds the container), 137 and 143 (killed).
-		if status.Name == upgradeContainer && ended.ExitCode != 1 {
+		// The step itself ends with 1 and says why, or with planbuilder.TrialFallbackExitCode on a node that fell back
+		// from its trial boot. Everything else is the step not having ended by itself: 255 with reason Unknown (the
+		// kubelet no longer finds the container), 137 and 143 (killed).
+		if status.Name == upgradeContainer && ended.ExitCode != 1 && ended.ExitCode != planbuilder.TrialFallbackExitCode {
 			interrupted = true
 		}
 	}
@@ -448,6 +463,10 @@ func interruptionOutcome(later []*corev1.Pod, now time.Time) int {
 			}
 			switch {
 			case status.State.Terminated != nil && status.State.Terminated.ExitCode == 0:
+				return interruptionWasReboot
+			case status.State.Terminated != nil && status.State.Terminated.ExitCode == planbuilder.TrialFallbackExitCode:
+				// The node came back from the reboot into its trial boot, which then fell back: the interruption was
+				// the reboot of the upgrade, and the fallback is reported by the pods that found it.
 				return interruptionWasReboot
 			case status.State.Terminated != nil || status.LastTerminationState.Terminated != nil:
 				return interruptionWasFailure
@@ -515,6 +534,37 @@ func describeAttempts(attempts []lifecyclev1alpha1.FailedAttempt, applying []str
 	}
 
 	return ". Attempts that ended without success, after which the job started again by itself: " + strings.Join(parts, "; ")
+}
+
+// trialFallbacks returns the newest attempt of each node whose upgrade step found the node fallen back from the trial
+// boot of the target operating system, in the order of the nodes' names.
+func trialFallbacks(attempts []lifecyclev1alpha1.FailedAttempt) []lifecyclev1alpha1.FailedAttempt {
+	last := map[string]lifecyclev1alpha1.FailedAttempt{}
+	for _, a := range attempts {
+		if a.ExitCode == nil || !planbuilder.IsTrialFallback(a.Container, *a.ExitCode, a.Message) {
+			continue
+		}
+		if before, ok := last[a.Node]; !ok || (before.At != nil && a.At != nil && before.At.Before(a.At)) {
+			last[a.Node] = a
+		}
+	}
+	out := make([]lifecyclev1alpha1.FailedAttempt, 0, len(last))
+	for _, node := range slices.Sorted(maps.Keys(last)) {
+		out = append(out, last[node])
+	}
+	return out
+}
+
+// describeFallbacks says which nodes fell back from their trial boot and that the upgrade stops there.
+func describeFallbacks(planName string, fallen []lifecyclev1alpha1.FailedAttempt) string {
+	nodes := make([]string, 0, len(fallen))
+	for _, a := range fallen {
+		nodes = append(nodes, a.Node)
+	}
+	return fmt.Sprintf("Plan %s: node %s fell back from the trial boot of the new operating system to the snapshot it ran before (%s). "+
+		"The upgrade stops here and is not retried: the node runs its previous operating system and the nodes that are not "+
+		"upgraded yet are left as they are",
+		planName, strings.Join(nodes, ", "), strings.TrimSpace(strings.TrimPrefix(fallen[0].Message, planbuilder.TrialFallbackPrefix)))
 }
 
 // describeFailedNodes describes the state in which the failed jobs of the given SUC Plan left their nodes.

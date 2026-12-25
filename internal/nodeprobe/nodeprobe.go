@@ -61,6 +61,10 @@ type Result struct {
 	// Empty when the marker does not exist or names none. It tells which release a node was installed from as long
 	// as Source is "marker", that is until its first upgrade.
 	ReleaseManifest string `json:"releaseManifest,omitempty"`
+	// MarkerCurrent says that the release marker of an upgraded node (Source "deployment") names the image of its
+	// deployment: the tool that upgraded it recorded the release it installed (elemental3ctl upgrade
+	// --release-manifest), so the marker describes the running snapshot. Older tools drop the marker at an upgrade.
+	MarkerCurrent bool `json:"markerCurrent,omitempty"`
 	// Error says why nothing could be read. A node that does not answer is upgraded as before.
 	Error string `json:"error,omitempty"`
 	// NodeUID is the UID of the Node object that gave the answer. The probe does not know it: the Lifecycle Manager
@@ -83,10 +87,13 @@ var (
 // The release manifest that the marker names is reported in every case in which the marker can be read.
 func Read(hostRoot string) Result {
 	marker, markerErr := os.ReadFile(filepath.Join(hostRoot, releaseMarker))
-	manifest := ""
+	manifest, markerImage := "", ""
 	if markerErr == nil {
 		if match := manifestLine.FindStringSubmatch(string(marker)); match != nil {
 			manifest = strings.TrimPrefix(match[1], "oci://")
+		}
+		if match := markerLine.FindStringSubmatch(string(marker)); match != nil {
+			markerImage = strings.TrimPrefix(match[1], "oci://")
 		}
 	}
 
@@ -97,7 +104,7 @@ func Read(hostRoot string) Result {
 
 	for _, match := range uriLine.FindAllStringSubmatch(string(deployment), -1) {
 		if image, ok := strings.CutPrefix(match[1], "oci://"); ok {
-			return Result{OSImage: image, Source: "deployment", ReleaseManifest: manifest}
+			return Result{OSImage: image, Source: "deployment", ReleaseManifest: manifest, MarkerCurrent: SameImage(markerImage, image)}
 		}
 	}
 
@@ -112,10 +119,16 @@ func Read(hostRoot string) Result {
 	return Result{Error: releaseMarker + " names no operating system image", ReleaseManifest: manifest}
 }
 
-// InstalledFrom returns the release manifest repository and the version that a node was installed from, when
-// its answer tells: the node still runs its installation (Source "marker") and the marker names a manifest.
+// InstalledFrom returns the release manifest repository and the version that the running system of a node was made
+// from, when its answer tells: the node still runs its installation (Source "marker") and the marker names a
+// manifest, or the node was upgraded by a tool that recorded the release it installed (the marker names the image of
+// the deployment). A marker that names another image than the deployment describes an earlier snapshot and tells
+// nothing.
 func (r Result) InstalledFrom() (repository, version string, ok bool) {
-	if r.Error != "" || r.Source != "marker" || r.ReleaseManifest == "" {
+	if r.Error != "" || r.ReleaseManifest == "" {
+		return "", "", false
+	}
+	if r.Source != "marker" && (r.Source != "deployment" || !r.MarkerCurrent) {
 		return "", "", false
 	}
 

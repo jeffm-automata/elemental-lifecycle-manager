@@ -116,6 +116,9 @@ type ReleaseReconciler struct {
 	// Nil switches the handoff off. AgentHandoffTimeout bounds those evictions; zero means the default.
 	AgentHandoff        *metav1.LabelSelector
 	AgentHandoffTimeout time.Duration
+	// OSUpgrade holds the trial boot settings of the OS plans (plan.OSUpgrade without the release manifest, which
+	// comes from the Release). The zero value upgrades without a trial boot.
+	OSUpgrade plan.OSUpgrade
 
 	// NodesAsked is set when the nodes are asked what they run (the node probe of the operating system phase). The
 	// progress of the Replace strategy then counts a node as replaced only when it runs the operating system image
@@ -230,6 +233,7 @@ func (r *ReleaseReconciler) reconcileNormal(ctx context.Context, release *lifecy
 		release.Status.Preflight = nil
 		release.Status.Progress = nil
 		release.Status.FailedAttempts = nil
+		release.Status.TrialFallbacks = nil
 		if release.Status.Version != "" && release.Status.Version == release.Spec.Version {
 			// The Release was edited without a change of its version, which is applied: what can differ is
 			// the configuration of its components. No node is visited for that.
@@ -453,6 +457,7 @@ func (r *ReleaseReconciler) keepAttempts(release *lifecyclev1alpha1.Release) {
 	if len(seen) == 0 {
 		return
 	}
+	keepTrialFallbacks(release, seen)
 
 	kept := slices.Clone(release.Status.FailedAttempts)
 	for _, attempt := range seen {
@@ -479,6 +484,29 @@ func (r *ReleaseReconciler) keepAttempts(release *lifecyclev1alpha1.Release) {
 		kept = kept[len(kept)-lifecyclev1alpha1.MaxFailedAttempts:]
 	}
 	release.Status.FailedAttempts = kept
+}
+
+// keepTrialFallbacks records, once per node and plan, the nodes that the attempts show fallen back from the trial boot
+// of their new operating system, with the phase of the plan.
+func keepTrialFallbacks(release *lifecyclev1alpha1.Release, attempts []lifecyclev1alpha1.FailedAttempt) {
+	for _, a := range attempts {
+		if a.ExitCode == nil || !plan.IsTrialFallback(a.Container, *a.ExitCode, a.Message) {
+			continue
+		}
+		known := slices.ContainsFunc(release.Status.TrialFallbacks, func(f lifecyclev1alpha1.TrialFallback) bool {
+			return f.Node == a.Node && f.Plan == a.Plan
+		})
+		if known {
+			continue
+		}
+		phase := string(upgrade.PhaseOS)
+		if !plan.IsOS(a.Plan) {
+			phase = string(upgrade.PhaseKubernetes)
+		}
+		release.Status.TrialFallbacks = append(release.Status.TrialFallbacks, lifecyclev1alpha1.TrialFallback{
+			Node: a.Node, Phase: phase, Plan: a.Plan, Message: a.Message, At: a.At,
+		})
+	}
 }
 
 // nodesBehind names the nodes that do not run the release: their kubelet reports another Kubernetes version, or
@@ -887,6 +915,9 @@ func (r *ReleaseReconciler) parseUpgradeConfig(ctx context.Context, manifest *re
 	}
 	config.OnePass = r.OnePassUpgrade
 	config.AgentHandoff, config.AgentHandoffTimeout = r.AgentHandoff, r.AgentHandoffTimeout
+	config.ReleaseManifest = plan.ReleaseManifestURI(release.Spec.Registry, release.Spec.Version)
+	config.OSTrial, config.OSTrialTimeout, config.OSTrialStable, config.OSTrialHealth =
+		r.OSUpgrade.Trial, r.OSUpgrade.TrialTimeout, r.OSUpgrade.TrialStable, r.OSUpgrade.TrialHealth
 
 	return config, nil
 }

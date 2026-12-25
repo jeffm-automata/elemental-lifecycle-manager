@@ -395,6 +395,43 @@ spec:
                 - nodesUpgraded
                 - percent
                 type: object
+              trialFallbacks:
+                description: |-
+                  TrialFallbacks names the nodes that fell back from the trial boot of their new operating system to the snapshot
+                  they ran before, with the phase. Such a node stops the upgrade (the phase is Failed). The list belongs to the
+                  generation of the Release.
+                items:
+                  description: |-
+                    TrialFallback is a node whose new operating system snapshot was booted on trial and did not prove healthy: the boot
+                    assessment of the tool rebooted it into the snapshot it ran before, without help. The upgrade stops there; the node
+                    keeps running its previous operating system and the nodes that were not upgraded yet are left as they are.
+                  properties:
+                    at:
+                      description: At is when the fallback was reported.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        Message is what the node reported: the OS image that was tried, the snapshot it is back on and why the boot
+                        assessment gave the trial up, shortened.
+                      type: string
+                    node:
+                      description: Node is the node that fell back.
+                      type: string
+                    phase:
+                      description: Phase is the upgrade phase in which the node fell
+                        back ("OS").
+                      type: string
+                    plan:
+                      description: Plan is the plan of the system upgrade controller
+                        whose job upgraded the node.
+                      type: string
+                  required:
+                  - node
+                  - phase
+                  - plan
+                  type: object
+                type: array
               version:
                 description: Version is the release version that is currently applied
                   on the environment.

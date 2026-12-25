@@ -73,6 +73,17 @@ type Config struct {
 	AgentHandoff *metav1.LabelSelector
 	// AgentHandoffTimeout bounds the evictions of AgentHandoff. Zero means plan.DefaultHandoffTimeout.
 	AgentHandoffTimeout time.Duration
+	// ReleaseManifest is the URI of the release manifest of the Release (registry and version). The OS plans pass
+	// it to the tool, which records it in the release marker of the new snapshot.
+	ReleaseManifest string
+	// OSTrial makes the OS plans upgrade with the tool's trial boot, where the tool of the OS image can. A setting
+	// of the Lifecycle Manager, not of the Release.
+	OSTrial bool
+	// OSTrialTimeout and OSTrialStable are the trial timeout and the time the health check has to hold, in
+	// seconds; zero takes the defaults. OSTrialHealth replaces the health check; empty takes the default.
+	OSTrialTimeout int
+	OSTrialStable  int
+	OSTrialHealth  string
 	// OS contains all upgrade configurations related to the target operating system.
 	OS *OSConfig
 	// Kubernetes contains all upgrade configurations related to the target Kubernetes distribution.

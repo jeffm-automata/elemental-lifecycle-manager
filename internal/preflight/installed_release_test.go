@@ -27,6 +27,7 @@ import (
 
 	lifecyclev1alpha1 "github.com/suse/elemental-lifecycle-manager/api/v1alpha1"
 	"github.com/suse/elemental-lifecycle-manager/internal/nodeprobe"
+	"github.com/suse/elemental-lifecycle-manager/internal/release"
 )
 
 // asker answers like the node probe: answers for the named nodes; the others are missing until timedOut.
@@ -184,3 +185,41 @@ func TestRepositoryName(t *testing.T) {
 }
 
 func contains(s, sub string) bool { return strings.Contains(s, sub) }
+
+// C54: a release of the same repository whose manifest states another line (RUN-B's fixture "other line") is refused for
+// the first Release too: the line of the installed release is read from its registry, once per release.
+func TestInstalledReleaseFirstReleaseOfAnotherLineInTheSameRepository(t *testing.T) {
+	a := &asker{answers: map[string]nodeprobe.Result{
+		irCP:     installedFrom(testRegistry + ":1.37.2-42.1-e3p.6"),
+		irWorker: installedFrom(testRegistry + ":1.37.2-42.1-e3p.6"),
+	}}
+	c := firstReleaseChecker(a)
+	reads := 0
+	c.ReadFacts = func(ctx context.Context, registry, version string) (*release.Facts, error) {
+		f, _ := goodFacts(ctx, registry, version)
+		if version == "1.37.2-99.1-fixture-other-line" {
+			f.Lineage = "e3p-test-fixture-other-line"
+		} else {
+			reads++
+		}
+		return f, nil
+	}
+	status := run(c, testRelease("1.37.2-99.1-fixture-other-line", ""))
+	expect(t, find(t, status, lifecyclev1alpha1.PreflightCheckInstalledRelease), lifecyclev1alpha1.PreflightFailed,
+		"release 1.37.2-99.1-fixture-other-line belongs to another line of releases (e3p-test-fixture-other-line): node cp1 was installed from release 1.37.2-42.1-e3p.6 of the line suse-core")
+	if reads != 2 {
+		t.Errorf("the installed release is read once per run of the checks (two runs), not once per node: %d reads", reads)
+	}
+
+	// The same line, newer: passes; an installed release that can not be read leaves the line unjudged.
+	expect(t, find(t, run(c, testRelease("1.37.2-42.1-e3p.7", "")), lifecyclev1alpha1.PreflightCheckInstalledRelease), lifecyclev1alpha1.PreflightPassed)
+	c.ReadFacts = func(ctx context.Context, registry, version string) (*release.Facts, error) {
+		if version == "1.37.2-42.1-e3p.6" {
+			return nil, errors.New("registry down")
+		}
+		f, _ := goodFacts(ctx, registry, version)
+		f.Lineage = "e3p-test-fixture-other-line"
+		return f, nil
+	}
+	expect(t, find(t, run(c, testRelease("1.37.2-99.1-fixture-other-line", "")), lifecyclev1alpha1.PreflightCheckInstalledRelease), lifecyclev1alpha1.PreflightPassed)
+}

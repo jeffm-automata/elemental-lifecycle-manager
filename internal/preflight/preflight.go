@@ -298,7 +298,8 @@ func (c *Checker) checkUpgradePath(ctx context.Context, rel *lifecyclev1alpha1.R
 // the node image was built from; the node probe reads it.
 //
 // Refused: a target of another line (the last path element of the manifest repository differs, as in the rule of
-// the webhook when the lineage is unknown) and a target older than the release a node was installed from. A node
+// the webhook when the lineage is unknown; or the line that the installed release's manifest states, read from its
+// registry, differs from the target's) and a target older than the release a node was installed from. A node
 // that does not answer in time, or whose answer does not tell, is not judged; when no node tells, the check is
 // Unknown and does not block. It reports false when the check does not apply: a Release that has been applied
 // before, or no probe.
@@ -334,6 +335,7 @@ func (c *Checker) checkInstalledRelease(ctx context.Context, rel *lifecyclev1alp
 
 	var refusals, told []string
 	silent := append([]string{}, missing...)
+	lineages := map[string]string{}
 	for i := range nodes.Items {
 		node := nodes.Items[i].Name
 		answer, ok := answers[node]
@@ -351,6 +353,13 @@ func (c *Checker) checkInstalledRelease(ctx context.Context, rel *lifecyclev1alp
 			refusals = append(refusals, fmt.Sprintf(
 				"release %s comes from another line of releases (repository %s): node %s was installed from release %s of the repository %s",
 				rel.Spec.Version, targetRepository, node, installed, repositoryName(repository)))
+			continue
+		}
+		if line := c.installedLineage(ctx, lineages, repository, installed); line != "" && facts != nil && factsErr == nil &&
+			facts.Lineage != "" && line != facts.Lineage {
+			refusals = append(refusals, fmt.Sprintf(
+				"release %s belongs to another line of releases (%s): node %s was installed from release %s of the line %s",
+				rel.Spec.Version, facts.Lineage, node, installed, line))
 			continue
 		}
 		if versionErr != nil {
@@ -381,6 +390,26 @@ func (c *Checker) checkInstalledRelease(ctx context.Context, rel *lifecyclev1alp
 		message += "; not told by: " + strings.Join(silent, ", ")
 	}
 	return check(name, lifecyclev1alpha1.PreflightPassed, "%s", message), true
+}
+
+// installedLineage returns the line of releases (the name its manifest states) of the release a node was installed
+// from, read once per release from its registry; "" when it can not be read, which leaves the line unjudged.
+func (c *Checker) installedLineage(ctx context.Context, seen map[string]string, repository, installed string) string {
+	key := repository + ":" + installed
+	if line, ok := seen[key]; ok {
+		return line
+	}
+	seen[key] = ""
+	if c.ReadFacts == nil {
+		return ""
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, c.timeout())
+	defer cancel()
+	if facts, err := c.ReadFacts(ctx, repository, installed); err == nil && facts != nil {
+		seen[key] = facts.Lineage
+	}
+	return seen[key]
 }
 
 // repositoryName returns the last path element of a release manifest repository, without a scheme or a tag.

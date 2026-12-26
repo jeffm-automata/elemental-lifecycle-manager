@@ -83,6 +83,9 @@ type SUCPlanReconciler struct {
 	PodReader client.Reader
 	// Attempts takes the attempts of jobs that ended without success. Nil: they are not looked for.
 	Attempts *AttemptLog
+	// MoveUpgradeController moves the system-upgrade-controller off a node, through the eviction API, before an OS
+	// plan takes that node (see guardUpgradeController). False leaves it to be stopped by the node's reboot.
+	MoveUpgradeController bool
 	// UncordonFallback makes a node that fell back from its trial boot schedulable again once its upgrade job is
 	// stopped: it runs the operating system it ran before. False leaves it cordoned (the system-upgrade-controller
 	// makes a node schedulable only when its job succeeds).
@@ -144,12 +147,36 @@ func NewSUCPlanReconciler(c client.Client) *SUCPlanReconciler {
 // Reconcile attempts to retrieve the desired SUC plan, or create it if it is missing.
 // It then provides a report on for the plan as seen in the upgrade process.
 func (p *SUCPlanReconciler) Reconcile(ctx context.Context, desired *upgradecattlev1.Plan) (*PlanResult, error) {
+	// The node that the system-upgrade-controller runs on is held before the plan exists, so that the controller does
+	// not take it first, and the controller is moved off it before it is upgraded.
+	var guard controllerGuard
+	if p.MoveUpgradeController && rebootsNodes(desired.Name) {
+		existing := &upgradecattlev1.Plan{}
+		err := p.Get(ctx, client.ObjectKeyFromObject(desired), existing)
+		switch {
+		case err == nil:
+			guard = p.guardUpgradeController(ctx, existing, true)
+		case apierrors.IsNotFound(err):
+			guard = p.guardUpgradeController(ctx, desired, false)
+		default:
+			return nil, fmt.Errorf("parsing plan: %w", err)
+		}
+	}
+
 	plan, err := p.getOrCreatePlan(ctx, desired)
 	if err != nil {
 		return nil, fmt.Errorf("parsing plan: %w", err)
 	}
 
 	result := &PlanResult{Status: parsePhaseStatusFromPlan(plan)}
+	if guard.inProgress && result.Status.State == lifecyclev1alpha1.PlanComplete {
+		// The controller has nothing left to take only because a node is held for the move, or was let go a moment
+		// ago: the plan is not done.
+		result.Status = &upgrade.PhaseStatus{State: lifecyclev1alpha1.UpgradeInProgress, Message: fmt.Sprintf("Plan %s:", plan.Name)}
+	}
+	if guard.note != "" && result.Status.State != lifecyclev1alpha1.PlanComplete {
+		result.Status.Message += guard.note
+	}
 
 	// Attempts that ended without success while the job goes on: a job of a plan is tried again many times before
 	// the system upgrade controller reports it as failed, so without this nothing says that anything went wrong

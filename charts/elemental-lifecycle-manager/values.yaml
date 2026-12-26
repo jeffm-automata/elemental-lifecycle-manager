@@ -197,6 +197,17 @@ osTrial:
   healthCommand: null
   uncordonFallback: null
 
+# The pod of the system-upgrade-controller is never evicted by the drain of an upgrade job (the controller leaves its
+# own pod out of every drain), so the reboot of its node stopped it without an eviction (lab run L57). With move true
+# (null keeps the default, true) the node the controller runs on is upgraded last by an OS plan; before its turn the
+# node is cordoned, the controller's pod is evicted (a PodDisruptionBudget is respected) and the node is taken only
+# once the controller runs on another node. Where no other node can run it (a single node) nothing is done and the
+# Release status says so. false leaves the controller to be stopped by the reboot, as before.
+#
+# CARRIED BUILD (0.3.1-e3p.27, L58): new.
+upgradeController:
+  move: null
+
 extraArgs: []
 extraEnv: []
 extraVolumes: []

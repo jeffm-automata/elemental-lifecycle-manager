@@ -244,6 +244,13 @@ func main() {
 		setupLog.Error(err, "the uncordon setting of fallen-back nodes is ignored, the default is used")
 	}
 	sucPlanReconciler.UncordonFallback = uncordonFallback
+	// The system-upgrade-controller is moved off a node, through the eviction API, before an OS plan takes that node,
+	// unless ELEMENTAL_MOVE_UPGRADE_CONTROLLER=false (L58). Its own drain never evicts it (lab run L57).
+	moveUpgradeController, err := reconcilers.ParseMoveUpgradeController(os.Getenv)
+	if err != nil {
+		setupLog.Error(err, "the setting for moving the system-upgrade-controller is ignored, the default is used")
+	}
+	sucPlanReconciler.MoveUpgradeController = moveUpgradeController
 
 	// The reason of a failed chart upgrade is read from the log of the Helm job.
 	jobFailures, err := helm.NewJobFailures()

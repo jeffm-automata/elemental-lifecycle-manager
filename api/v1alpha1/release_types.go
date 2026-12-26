@@ -65,7 +65,8 @@ const (
 // RetryRequestedAnnotation on a Release asks for the upgrade of nodes to be tried again after it was given up:
 // a plan whose job failed is retried MaxPlanRetries times and then left alone, because a job that keeps failing
 // needs a person. When the person has looked, any new value of this annotation (the time, for instance) starts
-// the retries again. The annotation is not part of the spec: it starts no new upgrade and changes no version.
+// the retries again. It also tries the upgrade of a node that fell back from its trial boot once more (C59). The
+// annotation is not part of the spec: it starts no new upgrade and changes no version.
 const RetryRequestedAnnotation = "lifecycle.suse.com/retry-requested"
 
 // Limits of ReleaseSpec.DrainTimeout.

@@ -501,9 +501,13 @@ func parseUpgradeScriptFor(osImage string, onePass bool) (string, error) {
 		StopAndRebootScript   string
 		TrialFallbackExitCode int
 		TrialFallbackPrefix   string
+		TrialRetryAnnotation  string
+		TrialRetryJSONPath    string
 	}{
 		TrialFallbackExitCode: TrialFallbackExitCode,
 		TrialFallbackPrefix:   TrialFallbackPrefix,
+		TrialRetryAnnotation:  TrialRetryAnnotation,
+		TrialRetryJSONPath:    strings.ReplaceAll(TrialRetryAnnotation, ".", `\.`),
 		FetchRemote:           fetchRemote(),
 		OnePass:               onePass,
 		StopAndRebootScript:   stopAndRebootScript,

@@ -68,6 +68,8 @@ TRIAL_CMDLINE="${TRIAL_CMDLINE:-/proc/cmdline}"
 TOOL="${TOOL:-elemental3ctl}"
 TERMINATION_LOG="${TERMINATION_LOG:-/dev/termination-log}"
 NODE_NAME="${SYSTEM_UPGRADE_NODE_NAME:-}"
+TRIAL_RETRIED="${TRIAL_RETRIED:-$HOST$TRIAL_DIR/retried}"
+KUBELET_KUBECONFIG="${KUBELET_KUBECONFIG:-/var/lib/rancher/rke2/agent/kubelet.kubeconfig}"
 
 # trial_field <name>: a string or number field of the boot assessment state, empty when there is none.
 trial_field() {
@@ -106,9 +108,23 @@ wait_trial_confirmed() {
     return 0
 }
 
+# trial_retry_request: the retry request that the Lifecycle Manager wrote into the annotation lifecycle.suse.com/trial-retry
+# of this node when somebody asked for the upgrade of a fallen-back node to be tried again. It is read with the node's
+# own credentials in the host's mount namespace (a node may read its own Node object). Empty when there is none or it
+# cannot be read: the node is then not upgraded again.
+trial_retry_request() {
+    printf '%s' "$NODE_NAME" | grep -qx '[a-z0-9][a-z0-9.-]*' || return 0
+    nsenter --target 1 --mount -- /var/lib/rancher/rke2/bin/kubectl --kubeconfig "$KUBELET_KUBECONFIG" --request-timeout=20s \
+        get node "$NODE_NAME" -o "jsonpath={.metadata.annotations.lifecycle\.suse\.com/trial-retry}" 2>/dev/null || true
+}
+
 # check_trial_fallback: a node that was upgraded to the target OS image with a trial boot and runs the snapshot it
 # ran before has fallen back. It is not upgraded again: the step says so and ends with its own exit code, which the
 # Lifecycle Manager reports with the node and the phase, and the upgrade stops there.
+#
+# The one exception is a retry on request: a finished fallback (state rolled-back) whose node carries a retry request
+# that this node has not taken yet is upgraded once more, with a new trial boot. The request taken is kept on the node,
+# so the same request does not start a second retry after a second fallback.
 check_trial_fallback() {
     [ -f "$TRIAL_RECORD" ] || return 0
     RECORDED_IMAGE=""
@@ -121,6 +137,14 @@ check_trial_fallback() {
         trial) [ -n "$(booted_snapshot)" ] && [ "$(booted_snapshot)" != "$RECORDED_SNAPSHOT" ] || return 0 ;;
         *) return 0 ;;
     esac
+    if [ "$(trial_field state)" = rolled-back ]; then
+        RETRY="$(trial_retry_request)"
+        if [ -n "$RETRY" ] && [ "$RETRY" != "$(cat "$TRIAL_RETRIED" 2>/dev/null)" ]; then
+            printf '%s' "$RETRY" > "$TRIAL_RETRIED" && rm -f "$TRIAL_RECORD" || return 1
+            echo "The node fell back from the trial boot of OS image $INCOMING (snapshot $RECORDED_SNAPSHOT) before. The upgrade is tried again on request ($RETRY), with a new trial boot."
+            return 0
+        fi
+    fi
     CAUSE="$(trial_cause)"
     MESSAGE="$TRIAL_FALLBACK_PREFIX node ${NODE_NAME:-$(cat "$HOST/etc/hostname" 2>/dev/null)} fell back from the trial boot of OS image $INCOMING (snapshot $RECORDED_SNAPSHOT) to snapshot $(booted_snapshot) in phase OS: ${CAUSE:-the boot assessment recorded no cause}. The node runs its previous operating system and is not upgraded again; the upgrade stops here."
     echo "ERROR: $MESSAGE"
@@ -240,7 +264,10 @@ esac
 
 # A node that fell back from the trial boot of this OS image is not upgraded again.
 if [ "$TRIAL" = true ]; then
-    check_trial_fallback
+    if ! check_trial_fallback; then
+        echo "ERROR: the retry request could not be recorded on the node. The node is not upgraded."
+        exit 1
+    fi
 fi
 
 if ! os_upgrade; then

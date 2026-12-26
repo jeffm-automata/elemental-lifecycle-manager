@@ -33,6 +33,10 @@ const (
 	TrialFallbackExitCode = 3
 	// TrialFallbackPrefix starts the termination message of an upgrade step that found its node fallen back.
 	TrialFallbackPrefix = "ELEMENTAL-TRIAL-FALLBACK:"
+	// TrialRetryAnnotation on a Node holds a retry request (the value of lifecyclev1alpha1.RetryRequestedAnnotation of
+	// the Release) that lets the upgrade step upgrade the node again after it fell back from a trial boot. The step
+	// takes each value once.
+	TrialRetryAnnotation = "lifecycle.suse.com/trial-retry"
 
 	// DefaultTrialTimeout is the time in seconds that the new snapshot has to become healthy on its trial boot.
 	// A node of a cluster is healthy when its kubelet runs and the API server reports the node Ready; after the
@@ -46,6 +50,8 @@ const (
 	envTrialTimeout    = "ELEMENTAL_OS_TRIAL_TIMEOUT"
 	envTrialStable     = "ELEMENTAL_OS_TRIAL_STABLE"
 	envTrialHealth     = "ELEMENTAL_OS_TRIAL_HEALTH"
+
+	envTrialUncordonFallback = "ELEMENTAL_OS_TRIAL_UNCORDON_FALLBACK"
 )
 
 // OSUpgrade is what the upgrade step of an OS plan is told besides the OS image.
@@ -187,4 +193,19 @@ func ParseOSTrial(getenv func(string) string) (OSUpgrade, error) {
 		return OSUpgrade{}, err
 	}
 	return o, nil
+}
+
+// ParseUncordonFallback reads ELEMENTAL_OS_TRIAL_UNCORDON_FALLBACK (default true): whether a node that fell back from
+// its trial boot is made schedulable again once its upgrade job is stopped. A value that is not a boolean keeps the
+// default and is returned as an error.
+func ParseUncordonFallback(getenv func(string) string) (bool, error) {
+	v := strings.TrimSpace(getenv(envTrialUncordonFallback))
+	if v == "" {
+		return true, nil
+	}
+	enabled, err := strconv.ParseBool(v)
+	if err != nil {
+		return true, fmt.Errorf("%s=%q: %w", envTrialUncordonFallback, v, err)
+	}
+	return enabled, nil
 }

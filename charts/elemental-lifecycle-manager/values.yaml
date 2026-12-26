@@ -183,12 +183,19 @@ agentHandoff:
 # rke2 service is active, the kubelet answers on 127.0.0.1:10248 and the API server reports the node Ready (read with
 # the kubelet's own credentials).
 #
-# CARRIED BUILD (0.3.1-e3p.23, C58): new.
+# uncordonFallback: a node that fell back is kept away from the upgrade (its upgrade job is stopped and the
+# system-upgrade-controller skips it for the plan: nothing cordons, drains or upgrades it again for this release) and,
+# with true, made schedulable again once the pods of its job are gone: it runs the operating system it ran before.
+# null keeps the default (true); false leaves it cordoned. The upgrade of such a node is tried again, with a new
+# trial boot, when the Release gets a new value of the annotation lifecycle.suse.com/retry-requested.
+#
+# CARRIED BUILD (0.3.1-e3p.23, C58): new. uncordonFallback and the retry on request: 0.3.1-e3p.24 (C59).
 osTrial:
   enabled: null
   timeout: null
   stable: null
   healthCommand: null
+  uncordonFallback: null
 
 extraArgs: []
 extraEnv: []

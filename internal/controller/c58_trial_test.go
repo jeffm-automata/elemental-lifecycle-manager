@@ -64,3 +64,36 @@ func TestTrialFallbacksAreKeptInTheReleaseWithThePhase(t *testing.T) {
 		t.Errorf("not a fallback: %+v", other.Status.TrialFallbacks)
 	}
 }
+
+// C59: a fallen-back node whose upgrade is tried again on request is no longer named as fallen back, also when the
+// attempts of the same reconcile still show the fallback that was retried.
+func TestARetriedFallbackIsForgottenByTheRelease(t *testing.T) {
+	at := metav1.NewTime(time.Date(2026, 12, 26, 1, 16, 0, 0, time.UTC))
+	message := plan.TrialFallbackPrefix + " node w1 fell back from the trial boot of OS image reg/os:2 (snapshot 3) to snapshot 2 in phase OS: x"
+	fallback := func(node, pod string) lifecyclev1alpha1.FailedAttempt {
+		return lifecyclev1alpha1.FailedAttempt{Node: node, Plan: "elemental-os-worker-16-1", Pod: pod, Container: "upgrade",
+			ExitCode: new(int32(plan.TrialFallbackExitCode)), Reason: "Error", Message: message, At: &at}
+	}
+
+	log := &reconcilers.AttemptLog{}
+	r := &ReleaseReconciler{Attempts: log}
+	release := &lifecyclev1alpha1.Release{}
+	log.Record(fallback("w1", "apply-fell1"), fallback("w2", "apply-fell-w2"))
+	r.keepAttempts(release)
+	if len(release.Status.TrialFallbacks) != 2 {
+		t.Fatalf("two fallbacks: %+v", release.Status.TrialFallbacks)
+	}
+
+	log.Record(fallback("w1", "apply-fell2"))
+	log.RecordRetry("elemental-os-worker-16-1", "w1")
+	r.keepAttempts(release)
+	if len(release.Status.TrialFallbacks) != 1 || release.Status.TrialFallbacks[0].Node != "w2" {
+		t.Errorf("only the node that was not retried is named: %+v", release.Status.TrialFallbacks)
+	}
+
+	log.RecordRetry("elemental-os-worker-16-1", "w2")
+	r.keepAttempts(release)
+	if release.Status.TrialFallbacks != nil {
+		t.Errorf("none left: %+v", release.Status.TrialFallbacks)
+	}
+}

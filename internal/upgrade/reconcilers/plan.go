@@ -83,12 +83,39 @@ type SUCPlanReconciler struct {
 	PodReader client.Reader
 	// Attempts takes the attempts of jobs that ended without success. Nil: they are not looked for.
 	Attempts *AttemptLog
+	// UncordonFallback makes a node that fell back from its trial boot schedulable again once its upgrade job is
+	// stopped: it runs the operating system it ran before. False leaves it cordoned (the system-upgrade-controller
+	// makes a node schedulable only when its job succeeds).
+	UncordonFallback bool
 }
 
 // AttemptLog hands the failed attempts that the plan reconciler sees to whoever writes the status of the Release.
 type AttemptLog struct {
 	mu       sync.Mutex
 	attempts []lifecyclev1alpha1.FailedAttempt
+	retried  []NodePlan
+}
+
+// NodePlan names a node of a plan.
+type NodePlan struct {
+	Plan, Node string
+}
+
+// RecordRetry notes that the upgrade of a node that fell back from its trial boot is tried again on request, so that
+// the Release forgets that fallback.
+func (l *AttemptLog) RecordRetry(plan, node string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.retried = append(l.retried, NodePlan{Plan: plan, Node: node})
+}
+
+// DrainRetries returns the retries recorded since the last call and forgets them.
+func (l *AttemptLog) DrainRetries() []NodePlan {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := l.retried
+	l.retried = nil
+	return out
 }
 
 // Record adds attempts to the log.
@@ -128,30 +155,33 @@ func (p *SUCPlanReconciler) Reconcile(ctx context.Context, desired *upgradecattl
 	// the system upgrade controller reports it as failed, so without this nothing says that anything went wrong
 	// (a node that lost power during its upgrade; a drain that failed right after a reboot). The pods are gone
 	// when the plan is removed at the end of its phase, so they are looked at while they are there.
+	var failed []lifecyclev1alpha1.FailedAttempt
 	if p.Attempts != nil {
-		failed, err := p.failedAttempts(ctx, plan)
+		var err error
+		failed, err = p.failedAttempts(ctx, plan)
 		if err != nil {
 			// What is reported about attempts never holds up the upgrade.
 			log.FromContext(ctx).Info("The pods of the plan could not be read", "plan", plan.Name, "error", err.Error())
 		}
+		// A fallback that a pod reported before the last retry on request is the one that was retried.
+		failed = slices.DeleteFunc(failed, func(a lifecyclev1alpha1.FailedAttempt) bool { return staleFallbackAttempt(plan, a) })
 		p.Attempts.Record(failed...)
 		if result.Status.State == lifecyclev1alpha1.UpgradeInProgress {
 			result.Status.Message += describeAttempts(failed, plan.Status.Applying)
 		}
+	}
 
-		// A node that fell back from the trial boot of its new operating system stops the upgrade: the plan is not
-		// retried, the phase fails with the node, and no later plan or phase starts. The node runs the system it ran
-		// before; its job does not upgrade it again.
-		if fallen := trialFallbacks(failed); len(fallen) > 0 {
-			result.Status = &upgrade.PhaseStatus{
-				State:   lifecyclev1alpha1.UpgradeFailed,
-				Message: describeFallbacks(plan.Name, fallen),
-			}
-			if note, err := p.describeFailedNodes(ctx, plan); err == nil {
-				result.Status.Message += note
-			}
-			return result, nil
-		}
+	// A node that fell back from the trial boot of its new operating system stops the upgrade: the plan is not
+	// retried, the phase fails with the node, and no later plan or phase starts. The node runs the system it ran
+	// before; its job is stopped and nothing cordons, drains or upgrades it again for this plan, unless a retry is
+	// requested. The record is kept on the plan, so this holds after the pods that reported it are gone.
+	fallbackStatus, err := p.handleFallbacks(ctx, plan, failed, desired.Annotations[planbuilder.RetryRequestAnnotation])
+	if err != nil {
+		return nil, fmt.Errorf("handling nodes of plan %q that fell back from their trial boot: %w", plan.Name, err)
+	}
+	if fallbackStatus != nil {
+		result.Status = fallbackStatus
+		return result, nil
 	}
 
 	switch result.Status.State {
@@ -557,18 +587,6 @@ func trialFallbacks(attempts []lifecyclev1alpha1.FailedAttempt) []lifecyclev1alp
 		out = append(out, last[node])
 	}
 	return out
-}
-
-// describeFallbacks says which nodes fell back from their trial boot and that the upgrade stops there.
-func describeFallbacks(planName string, fallen []lifecyclev1alpha1.FailedAttempt) string {
-	nodes := make([]string, 0, len(fallen))
-	for _, a := range fallen {
-		nodes = append(nodes, a.Node)
-	}
-	return fmt.Sprintf("Plan %s: node %s fell back from the trial boot of the new operating system to the snapshot it ran before (%s). "+
-		"The upgrade stops here and is not retried: the node runs its previous operating system and the nodes that are not "+
-		"upgraded yet are left as they are",
-		planName, strings.Join(nodes, ", "), strings.TrimSpace(strings.TrimPrefix(fallen[0].Message, planbuilder.TrialFallbackPrefix)))
 }
 
 // describeFailedNodes describes the state in which the failed jobs of the given SUC Plan left their nodes.

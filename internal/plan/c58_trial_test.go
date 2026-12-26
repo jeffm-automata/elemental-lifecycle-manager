@@ -89,7 +89,9 @@ disks:
 			// The tool of the OS image: only its help is asked in the container.
 			"elemental3ctl": `[ "$1 $2" = "upgrade --help" ] && printf '%s' "$TOOL_HELP"`,
 			// The upgrade on the host arms the trial as the tool does: the state names the new and the fallback snapshot.
-			"nsenter": `for a in "$@"; do printf '%s\n' "$a"; done > "$CALLS/nsenter"
+			// C59: the step reads the node's retry request with kubectl on the host (TRIAL_RETRY is its answer).
+			"nsenter": `case "$*" in "--target 1 --mount -- "*kubectl*) printf '%s\n' "$*" >> "$CALLS/kubectl"; printf '%s' "${TRIAL_RETRY:-}"; exit 0 ;; esac
+for a in "$@"; do printf '%s\n' "$a"; done > "$CALLS/nsenter"
 printf '%s' "${CONTAINERD_SOCK:-}" > "$CALLS/nsenter-sock"
 [ -n "${NSENTER_FAILS:-}" ] && exit 1
 printf '{\n  "state": "armed",\n  "trialSnapshot": 3,\n  "fallbackSnapshot": 2,\n  "updated": "x"\n}\n' > "$HOST/var/lib/elemental/boot-assessment/state.json"`,
@@ -308,6 +310,62 @@ printf '{\n  "state": "armed",\n  "trialSnapshot": 3,\n  "fallbackSnapshot": 2,\
 			Entry("a trial that was confirmed (the record of an earlier upgrade)", osImage+" 3\n", fmt.Sprintf(stateFmt, "confirmed", ""), 3),
 		)
 
+		// C59: a retry on request. The Lifecycle Manager writes the Release's retry request into the node's annotation;
+		// the step of a node that fell back takes each request once and upgrades it again with a new trial boot.
+		Describe("a retry of a fallen-back node on request", func() {
+			fellBack := func() fakeNode {
+				n := newNode(previous, 2, fmt.Sprintf(stateFmt, "rolled-back", "the health check did not hold"), toolHelpTrial)
+				Expect(os.MkdirAll(filepath.Join(n.host, "var", "lib", "elemental", "lcm-trial"), 0o755)).To(Succeed())
+				Expect(os.WriteFile(filepath.Join(n.host, "var", "lib", "elemental", "lcm-trial", "target"), []byte(osImage+" 3\n"), 0o644)).To(Succeed())
+				return n
+			}
+			retried := func(n fakeNode) string {
+				data, _ := os.ReadFile(filepath.Join(n.host, "var", "lib", "elemental", "lcm-trial", "retried"))
+				return string(data)
+			}
+
+			It("upgrades the node again with a new trial boot when it carries a request it has not taken", func() {
+				n := fellBack()
+				o := run(n, script(), append(trialEnv(OSUpgrade{Trial: true}), "TRIAL_RETRY=2026-12-26T02:00:00Z")...)
+				Expect(o.exitCode).ToNot(Equal(TrialFallbackExitCode), o.output)
+				Expect(o.output).To(ContainSubstring("The upgrade is tried again on request (2026-12-26T02:00:00Z), with a new trial boot."))
+				Expect(o.nsenter).To(ContainSubstring("--trial\n"))
+				Expect(o.rebooted).To(BeTrue(), o.output)
+				Expect(retried(n)).To(Equal("2026-12-26T02:00:00Z"))
+				Expect(o.termination).To(BeEmpty())
+
+				kubectl, err := os.ReadFile(filepath.Join(n.calls, "kubectl"))
+				Expect(err).ToNot(HaveOccurred())
+				Expect(string(kubectl)).To(ContainSubstring("--target 1 --mount -- /var/lib/rancher/rke2/bin/kubectl --kubeconfig /var/lib/rancher/rke2/agent/kubelet.kubeconfig"))
+				Expect(string(kubectl)).To(ContainSubstring("get node " + node + " -o jsonpath={.metadata.annotations.lifecycle\\.suse\\.com/trial-retry}"))
+			})
+
+			It("does not take the same request twice: a second fallback after the retry stops the upgrade again", func() {
+				n := fellBack()
+				Expect(os.WriteFile(filepath.Join(n.host, "var", "lib", "elemental", "lcm-trial", "retried"), []byte("2026-12-26T02:00:00Z"), 0o644)).To(Succeed())
+				o := run(n, script(), append(trialEnv(OSUpgrade{Trial: true}), "TRIAL_RETRY=2026-12-26T02:00:00Z")...)
+				Expect(o.exitCode).To(Equal(TrialFallbackExitCode), o.output)
+				Expect(o.nsenter).To(BeEmpty())
+				Expect(o.rebooted).To(BeFalse())
+			})
+
+			It("does not upgrade a node without a request", func() {
+				n := fellBack()
+				o := run(n, script(), trialEnv(OSUpgrade{Trial: true})...)
+				Expect(o.exitCode).To(Equal(TrialFallbackExitCode), o.output)
+				Expect(retried(n)).To(BeEmpty())
+			})
+
+			It("does not retry while the fallback boot has not finished its assessment", func() {
+				n := newNode(previous, 2, fmt.Sprintf(stateFmt, "trial", ""), toolHelpTrial)
+				Expect(os.MkdirAll(filepath.Join(n.host, "var", "lib", "elemental", "lcm-trial"), 0o755)).To(Succeed())
+				Expect(os.WriteFile(filepath.Join(n.host, "var", "lib", "elemental", "lcm-trial", "target"), []byte(osImage+" 3\n"), 0o644)).To(Succeed())
+				o := run(n, script(), append(trialEnv(OSUpgrade{Trial: true}), "TRIAL_RETRY=2026-12-26T02:00:00Z")...)
+				Expect(o.exitCode).To(Equal(TrialFallbackExitCode), o.output)
+				Expect(filepath.Join(n.calls, "kubectl")).ToNot(BeAnExistingFile())
+			})
+		})
+
 		It("waits on a node that runs the target on trial until its boot assessment confirms it", func() {
 			n := newNode(osImage, 3, fmt.Sprintf(stateFmt, "trial", ""), toolHelpTrial)
 			o := run(n, script(), append(trialEnv(OSUpgrade{Trial: true}), "TRIAL_POLL=10", "CONFIRM_ON_SLEEP=1")...)
@@ -343,6 +401,14 @@ var _ = Describe("The trial boot settings of the Lifecycle Manager", func() {
 
 	It("upgrades with a trial boot by default", func() {
 		Expect(ParseOSTrial(env(nil))).To(Equal(OSUpgrade{Trial: true, TrialTimeout: DefaultTrialTimeout, TrialStable: DefaultTrialStable}))
+	})
+
+	It("makes a fallen-back node schedulable again by default (C59)", func() {
+		Expect(ParseUncordonFallback(env(nil))).To(BeTrue())
+		Expect(ParseUncordonFallback(env(map[string]string{envTrialUncordonFallback: "false"}))).To(BeFalse())
+		enabled, err := ParseUncordonFallback(env(map[string]string{envTrialUncordonFallback: "maybe"}))
+		Expect(err).To(HaveOccurred())
+		Expect(enabled).To(BeTrue())
 	})
 
 	It("takes the chart's values", func() {

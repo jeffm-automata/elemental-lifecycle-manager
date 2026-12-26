@@ -26,7 +26,9 @@ rules:
     resources:
       - nodes
     verbs:
+      - get
       - list
+      - patch
       - watch
   - apiGroups:
       - ""
@@ -73,6 +75,7 @@ rules:
     resources:
       - jobs
     verbs:
+      - delete
       - get
       - list
       - watch

@@ -221,6 +221,13 @@ func main() {
 	attempts := &reconcilers.AttemptLog{}
 	sucPlanReconciler.PodReader = mgr.GetAPIReader()
 	sucPlanReconciler.Attempts = attempts
+	// A node that fell back from its trial boot is made schedulable again once its upgrade job is stopped, unless
+	// ELEMENTAL_OS_TRIAL_UNCORDON_FALLBACK=false (C59).
+	uncordonFallback, err := plan.ParseUncordonFallback(os.Getenv)
+	if err != nil {
+		setupLog.Error(err, "the uncordon setting of fallen-back nodes is ignored, the default is used")
+	}
+	sucPlanReconciler.UncordonFallback = uncordonFallback
 
 	// The reason of a failed chart upgrade is read from the log of the Helm job.
 	jobFailures, err := helm.NewJobFailures()

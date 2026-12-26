@@ -118,6 +118,10 @@ spec:
             - name: ELEMENTAL_OS_TRIAL_HEALTH
               value: {{ .Values.osTrial.healthCommand | toString | quote }}
             {{- end }}
+            {{- if not (kindIs "invalid" .Values.osTrial.uncordonFallback) }}
+            - name: ELEMENTAL_OS_TRIAL_UNCORDON_FALLBACK
+              value: {{ .Values.osTrial.uncordonFallback | toString | quote }}
+            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

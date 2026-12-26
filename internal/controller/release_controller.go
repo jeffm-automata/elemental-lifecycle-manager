@@ -140,13 +140,13 @@ type ReleaseReconciler struct {
 // +kubebuilder:rbac:groups=lifecycle.suse.com,resources=releases,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=lifecycle.suse.com,resources=releases/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=lifecycle.suse.com,resources=releases/finalizers,verbs=update
-// +kubebuilder:rbac:groups="",resources=nodes,verbs=watch;list
+// +kubebuilder:rbac:groups="",resources=nodes,verbs=get;watch;list;patch
 // +kubebuilder:rbac:groups="",resources=nodes/proxy,verbs=get
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 // +kubebuilder:rbac:groups=upgrade.cattle.io,resources=plans,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=helm.cattle.io,resources=helmcharts,verbs=get;list;watch;create;update;patch
-// +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch
+// +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;delete
 // +kubebuilder:rbac:groups="",resources=pods,verbs=list
 // +kubebuilder:rbac:groups="",resources=pods/log,verbs=get
 // +kubebuilder:rbac:groups="",resources=pods/eviction,verbs=create
@@ -454,10 +454,20 @@ func (r *ReleaseReconciler) keepAttempts(release *lifecyclev1alpha1.Release) {
 	}
 
 	seen := r.Attempts.Drain()
+	keepTrialFallbacks(release, seen)
+	// A fallen-back node whose upgrade is tried again on request is no longer named as fallen back. The attempts of
+	// the same reconcile may still show the fallback that was retried, so this comes after them.
+	for _, retried := range r.Attempts.DrainRetries() {
+		release.Status.TrialFallbacks = slices.DeleteFunc(release.Status.TrialFallbacks, func(f lifecyclev1alpha1.TrialFallback) bool {
+			return f.Node == retried.Node && f.Plan == retried.Plan
+		})
+	}
+	if len(release.Status.TrialFallbacks) == 0 {
+		release.Status.TrialFallbacks = nil
+	}
 	if len(seen) == 0 {
 		return
 	}
-	keepTrialFallbacks(release, seen)
 
 	kept := slices.Clone(release.Status.FailedAttempts)
 	for _, attempt := range seen {

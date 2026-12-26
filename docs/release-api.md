@@ -116,6 +116,20 @@ back does not upgrade it again: it ends with exit code 3 and a termination messa
 phase and does not retry the plan. Chart values `osTrial.enabled` (default true), `osTrial.timeout` (900 s),
 `osTrial.stable` (60 s), `osTrial.healthCommand`. A tool that cannot boot on trial upgrades as before.
 
+Once a node has fallen back, nothing cordons, drains or upgrades it again for this release: the Lifecycle Manager
+records it on the plan (annotation `lifecycle.suse.com/trial-fallbacks`), gives the node the label
+`plan.upgrade.cattle.io/<plan>=disabled` (the system-upgrade-controller then skips the node for that plan; the plan's
+spec and hash do not change, so the nodes done are not visited again) and removes the node's job with its pods. The
+nodes of the plan that are not upgraded and not being upgraded get the same label (named in the plan's annotation
+`lifecycle.suse.com/trial-held-nodes`), so the plan takes no further node; a node being upgraded is left to finish. With
+the chart value `osTrial.uncordonFallback` (default true) the node is made schedulable again once no pod of its job runs
+on it, once; with false it stays cordoned. A new value of the annotation `lifecycle.suse.com/retry-requested` on the
+Release tries the upgrade of the fallen-back nodes again: each gets the value in its annotation
+`lifecycle.suse.com/trial-retry`, the labels of the fallen-back and the held nodes are removed, the record is cleared and `status.trialFallbacks` forgets the
+node. The node's upgrade step reads that annotation with the node's own credentials and upgrades the node once more,
+with a new trial boot; it takes each value once, so a second fallback stops the upgrade again until the next request.
+The Lifecycle Manager needs `patch` on nodes and `delete` on jobs for this.
+
 The OS plans also pass the release manifest of the Release to the tool (`ELEMENTAL_UPGRADE_RELEASE_MANIFEST`); a tool
 that knows `upgrade --release-manifest` records it in the release marker (`/etc/elemental/release.yaml`) of the new
 snapshot, so an upgraded node still tells which release it runs (node probe, pre-flight check `InstalledRelease`).

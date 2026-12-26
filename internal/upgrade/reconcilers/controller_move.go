@@ -57,7 +57,9 @@ const (
 	UpgradeControllerEvictedAnnotation = "lifecycle.suse.com/upgrade-controller-evicted"
 
 	// UpgradeControllerMoveAnnotation on an OS plan records what was done about the system-upgrade-controller for
-	// the plan (JSON, see ControllerMove). It is decided once per plan.
+	// the plan: a JSON list with one ControllerMove per node it was decided for (L59; L58 wrote one object, which is
+	// still read). It is decided once per node: a node of the plan that the controller comes to run on later, and
+	// that the plan has still to take, is held and the controller moved off it again.
 	UpgradeControllerMoveAnnotation = "lifecycle.suse.com/upgrade-controller-move"
 
 	// DefaultControllerMoveWait is how long the system-upgrade-controller has, from the start of its move, to run and
@@ -70,7 +72,7 @@ const (
 	cordonedByMove = "true"
 )
 
-// ControllerMove is what an OS plan keeps about the system-upgrade-controller.
+// ControllerMove is what an OS plan keeps about the system-upgrade-controller and one node.
 type ControllerMove struct {
 	// Node is the node of the plan that the controller ran on.
 	Node string `json:"node"`
@@ -158,6 +160,48 @@ type controllerScene struct {
 	selector labels.Selector
 	base     labels.Selector
 	held     []*corev1.Node
+	// records are the nodes decided already for the plan.
+	records []ControllerMove
+}
+
+// decided returns the record of a node decided already for the plan, nil when there is none.
+func (s *controllerScene) decided(name string) *ControllerMove {
+	for i := range s.records {
+		if s.records[i].Node == name {
+			return &s.records[i]
+		}
+	}
+	return nil
+}
+
+// toTake: the plan has still to upgrade the node (it is in the plan's full selector, without the limit to the nodes
+// that pulled the OS image, and not upgraded), or upgrades it now. A node kept away by somebody else (a fallback,
+// C59) is not taken while that lasts and does not count.
+func (s *controllerScene) toTake(node *corev1.Node) bool {
+	if !s.base.Matches(labels.Set(node.Labels)) {
+		return false
+	}
+	if s.applying(node) {
+		return true
+	}
+	if s.upgraded(node) {
+		return false
+	}
+	return !s.heldByOthers(node)
+}
+
+// heldByOthers: the node carries the plan's disabled label, and not for the system-upgrade-controller.
+func (s *controllerScene) heldByOthers(node *corev1.Node) bool {
+	return node.Labels[upgradeapi.LabelPlanName(s.plan.Name)] == planNodeDisabled && node.Annotations[UpgradeControllerHoldAnnotation] != s.plan.Name
+}
+
+// safeFor: a node the controller may be moved to: one the plan does not take (outside its full selector) or has
+// upgraded, and that the plan does not upgrade now.
+func (s *controllerScene) safeFor(node *corev1.Node) bool {
+	if !s.base.Matches(labels.Set(node.Labels)) {
+		return true
+	}
+	return s.upgraded(node) && !s.applying(node)
 }
 
 // upgraded: the plan has upgraded the node (its label holds the plan's hash).
@@ -192,42 +236,61 @@ func (p *SUCPlanReconciler) guardUpgradeControllerOnce(ctx context.Context, plan
 		}
 	}
 
-	if record := controllerMoveRecord(plan); record != nil {
-		return p.afterControllerDecision(ctx, scene, record)
+	scene.records = controllerMoveRecords(plan)
+	decided, err := p.afterControllerDecisions(ctx, scene)
+	if err != nil {
+		return decided, err
 	}
 
 	controllers, err := p.upgradeControllerPods(ctx, plan.Namespace)
 	if err != nil {
-		return controllerGuard{}, err
+		return decided, err
 	}
 	ready, settled := readyController(controllers)
 
 	if guard, ok, err := p.continueControllerMove(ctx, scene, ready, settled); ok || err != nil {
-		return guard, err
+		return decided.and(guard), err
 	}
 
 	if ready == nil || !settled {
 		// No controller, or one that is starting or stopping (somebody else moves it): look again later. A node held
 		// for it stays held.
-		return controllerGuard{inProgress: len(scene.held) > 0}, nil
+		return decided.and(controllerGuard{inProgress: len(scene.held) > 0}), nil
 	}
-	return p.holdOrMoveController(ctx, scene, ready)
+	guard, err := p.holdOrMoveController(ctx, scene, ready)
+	return decided.and(guard), err
 }
 
-// afterControllerDecision: decided already for this plan, so nothing is held any more. A node that was let go stays
-// "in progress" until the controller has upgraded it, so that a plan that the controller called complete while the
-// node was held is not taken for done in the moment before the controller sees the node again.
-func (p *SUCPlanReconciler) afterControllerDecision(ctx context.Context, scene *controllerScene, record *ControllerMove) (controllerGuard, error) {
+// and combines the outcomes of two parts of one pass.
+func (g controllerGuard) and(other controllerGuard) controllerGuard {
+	return controllerGuard{note: g.note + other.note, inProgress: g.inProgress || other.inProgress}
+}
+
+// afterControllerDecisions looks at the nodes decided already for this plan: none of them is held any more. A node that
+// was let go stays "in progress" until the controller has upgraded it, so that a plan that the controller called
+// complete while the node was held (or that is still limited to the nodes that pulled the OS image) is not taken for
+// done in the moment before the controller sees the node again.
+func (p *SUCPlanReconciler) afterControllerDecisions(ctx context.Context, scene *controllerScene) (controllerGuard, error) {
+	guard := controllerGuard{}
+	kept := scene.held[:0]
 	for _, node := range scene.held {
+		if scene.decided(node.Name) == nil {
+			kept = append(kept, node)
+			continue
+		}
 		if err := p.releaseControllerHold(ctx, node); err != nil {
-			return controllerGuard{}, err
+			return guard, err
 		}
 	}
-	guard := controllerGuard{}
-	if !record.Moved {
-		guard.note = fmt.Sprintf(" The system-upgrade-controller was not moved off node %s before its upgrade: %s.", record.Node, record.Reason)
-	}
-	if node := findNode(scene.nodes, record.Node); node != nil && scene.selects(node) && !scene.upgraded(node) {
+	scene.held = kept
+	for _, record := range scene.records {
+		node := findNode(scene.nodes, record.Node)
+		if node == nil || !scene.base.Matches(labels.Set(node.Labels)) || scene.upgraded(node) {
+			continue
+		}
+		if !record.Moved {
+			guard.note += fmt.Sprintf(" The system-upgrade-controller was not moved off node %s before its upgrade: %s.", record.Node, record.Reason)
+		}
 		guard.inProgress = true
 		if !scene.applying(node) {
 			guard.note += fmt.Sprintf(" Waiting for the system-upgrade-controller to take node %s.", record.Node)
@@ -294,9 +357,14 @@ func (p *SUCPlanReconciler) holdOrMoveController(ctx context.Context, scene *con
 	if scene.applying(target) {
 		return controllerGuard{note: fmt.Sprintf(" The system-upgrade-controller runs on node %s, which is being upgraded already: it was not moved first.", target.Name)}, nil
 	}
-	if target.Labels[upgradeapi.LabelPlanName(scene.plan.Name)] == planNodeDisabled && target.Annotations[UpgradeControllerHoldAnnotation] != scene.plan.Name {
+	if scene.heldByOthers(target) {
 		// Kept away by somebody else (a fallback, C59): not ours.
 		return controllerGuard{}, nil
+	}
+	if record := scene.decided(target.Name); record != nil {
+		// Decided for this node already (it was let go, and the controller came back before the node was taken):
+		// not held a second time, so that the two cannot chase each other.
+		return controllerGuard{note: fmt.Sprintf(" The system-upgrade-controller runs on node %s again, which was let go for its upgrade already: it is not moved a second time.", target.Name)}, nil
 	}
 	if !anotherNodeCouldRun(scene.nodes, target.Name, &ready.Spec) {
 		return controllerGuard{note: fmt.Sprintf(" The system-upgrade-controller runs on node %s and no other node can run it: it is not moved and stops while the node reboots.", target.Name)}, nil
@@ -307,18 +375,32 @@ func (p *SUCPlanReconciler) holdOrMoveController(ctx context.Context, scene *con
 	}
 
 	// The node goes last: the other nodes of the plan are upgraded first, so that the controller is moved once, to a
-	// node that is done.
+	// node that is done (or that the plan does not take). They are counted over the plan's full selector: the first
+	// control plane plan is limited at first to the nodes that pulled the OS image (R3FIX5), and a move while the
+	// others were still to come put the controller on one of them, whose reboot then stopped it (lab run L58).
 	othersLeft := slices.ContainsFunc(scene.nodes, func(node corev1.Node) bool {
-		return node.Name != target.Name && scene.selects(&node) && (!scene.upgraded(&node) || scene.applying(&node))
+		return node.Name != target.Name && scene.toTake(&node)
 	})
 	if othersLeft || len(scene.plan.Status.Applying) > 0 || !scene.selects(target) {
 		return controllerGuard{inProgress: true, note: fmt.Sprintf(" Node %s is upgraded last: the system-upgrade-controller runs on it and is moved off it first.", target.Name)}, nil
 	}
 
-	if !anotherNodeFits(scene.nodes, target.Name, &ready.Spec) {
+	if !scene.safeNodeFits(target.Name, &ready.Spec) {
+		if anotherNodeFits(scene.nodes, target.Name, &ready.Spec) {
+			// Only nodes the plan has still to upgrade (kept away by a fallback for now) could take it: wait rather
+			// than move it onto a node whose reboot would stop it.
+			return controllerGuard{inProgress: true, note: fmt.Sprintf(" Node %s is upgraded last: the system-upgrade-controller runs on it, and no node that is upgraded or outside the plan can take it yet.", target.Name)}, nil
+		}
 		return p.giveUpControllerMove(ctx, scene, target, "", "no other node was ready and schedulable for it")
 	}
 	return p.startControllerMove(ctx, target, ready)
+}
+
+// safeNodeFits reports whether a node other than the given one fits the controller (anotherNodeFits) and is safe for it
+// (safeFor).
+func (s *controllerScene) safeNodeFits(except string, spec *corev1.PodSpec) bool {
+	safe := slices.DeleteFunc(slices.Clone(s.nodes), func(node corev1.Node) bool { return !s.safeFor(&node) })
+	return anotherNodeFits(safe, except, spec)
 }
 
 // startControllerMove cordons the node (unless it is cordoned already) and evicts the controller's pod.
@@ -420,9 +502,11 @@ func (p *SUCPlanReconciler) releaseControllerHold(ctx context.Context, node *cor
 	return nil
 }
 
-// writeControllerMove records the decision on the plan (or on the plan about to be created).
+// writeControllerMove records the decision for one node on the plan (or on the plan about to be created), beside those
+// for other nodes; a record for the same node is replaced.
 func (p *SUCPlanReconciler) writeControllerMove(ctx context.Context, plan *upgradecattlev1.Plan, exists bool, record ControllerMove) error {
-	data, err := json.Marshal(record)
+	records := slices.DeleteFunc(controllerMoveRecords(plan), func(r ControllerMove) bool { return r.Node == record.Node })
+	data, err := json.Marshal(append(records, record))
 	if err != nil {
 		return err
 	}
@@ -440,17 +524,26 @@ func (p *SUCPlanReconciler) writeControllerMove(ctx context.Context, plan *upgra
 	return nil
 }
 
-// controllerMoveRecord reads the decision of a plan; nil when there is none (or it cannot be read).
-func controllerMoveRecord(plan *upgradecattlev1.Plan) *ControllerMove {
-	value := plan.Annotations[UpgradeControllerMoveAnnotation]
+// controllerMoveRecords reads the decisions of a plan, one per node: a JSON list, or the single object L58 wrote. An
+// annotation that cannot be read gives none.
+func controllerMoveRecords(plan *upgradecattlev1.Plan) []ControllerMove {
+	value := strings.TrimSpace(plan.Annotations[UpgradeControllerMoveAnnotation])
 	if value == "" {
 		return nil
 	}
-	record := &ControllerMove{}
-	if err := json.Unmarshal([]byte(value), record); err != nil || record.Node == "" {
-		return nil
+	var records []ControllerMove
+	if strings.HasPrefix(value, "[") {
+		if err := json.Unmarshal([]byte(value), &records); err != nil {
+			return nil
+		}
+	} else {
+		record := ControllerMove{}
+		if err := json.Unmarshal([]byte(value), &record); err != nil {
+			return nil
+		}
+		records = []ControllerMove{record}
 	}
-	return record
+	return slices.DeleteFunc(records, func(r ControllerMove) bool { return r.Node == "" })
 }
 
 // upgradeControllerPods lists the pods of the system-upgrade-controller itself in the namespace of the plans: they

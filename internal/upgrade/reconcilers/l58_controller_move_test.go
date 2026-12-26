@@ -159,11 +159,15 @@ func l58Record(t *testing.T, c client.Client) *reconcilers.ControllerMove {
 	if value == "" {
 		return nil
 	}
-	record := &reconcilers.ControllerMove{}
-	if err := json.Unmarshal([]byte(value), record); err != nil {
+	// Since L59 a list with one record per node; the tests of L58 decide one node, the last record.
+	var records []reconcilers.ControllerMove
+	if err := json.Unmarshal([]byte(value), &records); err != nil {
 		t.Fatal(err)
 	}
-	return record
+	if len(records) == 0 {
+		return nil
+	}
+	return &records[len(records)-1]
 }
 
 func l58MustContain(t *testing.T, message string, wants ...string) {

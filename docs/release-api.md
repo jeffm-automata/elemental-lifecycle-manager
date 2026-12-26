@@ -120,6 +120,8 @@ Once a node has fallen back, nothing cordons, drains or upgrades it again for th
 records it on the plan (annotation `lifecycle.suse.com/trial-fallbacks`), gives the node the label
 `plan.upgrade.cattle.io/<plan>=disabled` (the system-upgrade-controller then skips the node for that plan; the plan's
 spec and hash do not change, so the nodes done are not visited again) and removes the node's job with its pods. The
+pods that this removal kills (a container ending with exit code 137 or 143, or a pod failing as a whole while it is
+removed, after the fallback) are not listed in `status.failedAttempts`: they are the stop, not attempts. The
 nodes of the plan that are not upgraded and not being upgraded get the same label (named in the plan's annotation
 `lifecycle.suse.com/trial-held-nodes`), so the plan takes no further node; a node being upgraded is left to finish. With
 the chart value `osTrial.uncordonFallback` (default true) the node is made schedulable again once no pod of its job runs

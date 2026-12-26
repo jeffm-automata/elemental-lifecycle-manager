@@ -396,6 +396,7 @@ func (p *SUCPlanReconciler) failedAttempts(ctx context.Context, plan *upgradecat
 	}
 
 	now := p.Now()
+	stopped := stoppedNodes(plan)
 	var out []lifecyclev1alpha1.FailedAttempt
 	for _, node := range slices.Sorted(maps.Keys(byNode)) {
 		nodePods := byNode[node]
@@ -418,6 +419,11 @@ func (p *SUCPlanReconciler) failedAttempts(ctx context.Context, plan *upgradecat
 					})
 				}
 			}
+			if since, ok := stopped[node]; ok {
+				attempts = slices.DeleteFunc(attempts, func(a lifecyclev1alpha1.FailedAttempt) bool {
+					return killedByStop(pod, a, since)
+				})
+			}
 			out = append(out, attempts...)
 		}
 	}
@@ -430,6 +436,38 @@ func (p *SUCPlanReconciler) failedAttempts(ctx context.Context, plan *upgradecat
 	}
 
 	return out, nil
+}
+
+// stoppedNodes returns, for each node whose job the Lifecycle Manager stops because the node fell back from its trial
+// boot (the plan's fallback record), the time of that fallback. The record goes with a retry on request.
+func stoppedNodes(plan *upgradecattlev1.Plan) map[string]time.Time {
+	out := map[string]time.Time{}
+	for _, r := range fallbackRecords(plan) {
+		if r.At != nil {
+			out[r.Node] = r.At.Time
+		}
+	}
+	return out
+}
+
+// killedByStop reports whether an entry of a pod on a stopped node is the stop itself, not an attempt: the Lifecycle
+// Manager (or the system-upgrade-controller, for the node it no longer applies the plan on) removes the node's job
+// after the fallback, and a container of a pod that was still running then ends killed (exit code 137 or 143), or the
+// pod being removed fails as a whole. L56: "container drain ... ended with exit code 143" was listed as a second
+// failed attempt after the refusal. Only what ended after the fallback counts as the stop; a refusal of the fallback
+// (exit code planbuilder.TrialFallbackExitCode) and any other error stay attempts.
+func killedByStop(pod *corev1.Pod, a lifecyclev1alpha1.FailedAttempt, fallbackAt time.Time) bool {
+	ended := a.At
+	if ended == nil {
+		ended = pod.DeletionTimestamp
+	}
+	if ended == nil || ended.Time.Before(fallbackAt) {
+		return false
+	}
+	if a.Container == "" {
+		return pod.DeletionTimestamp != nil
+	}
+	return a.ExitCode != nil && (*a.ExitCode == 137 || *a.ExitCode == 143)
 }
 
 // podAttempts returns the containers of the pod that ended with an error, or the pod itself when it failed without

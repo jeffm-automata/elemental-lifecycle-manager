@@ -164,6 +164,41 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "elemental-lifecycle-manager.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
+---
+# C60: the credential of a mirror of the cluster's registry setting, as a docker config Secret for the Helm Controller's
+# job (namespace kube-system, where the HelmChart resources are).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "elemental-lifecycle-manager.managerRoleName" . }}-registry-secrets
+  namespace: kube-system
+  labels:
+    {{- include "elemental-lifecycle-manager.labels" . | nindent 4 }}
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - secrets
+    verbs:
+      - create
+      - patch
+      - update
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "elemental-lifecycle-manager.managerRoleBindingName" . }}-registry-secrets
+  namespace: kube-system
+  labels:
+    {{- include "elemental-lifecycle-manager.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "elemental-lifecycle-manager.managerRoleName" . }}-registry-secrets
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "elemental-lifecycle-manager.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
 {{- if and .Values.metrics.enabled .Values.metrics.secure }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1

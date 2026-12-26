@@ -20,14 +20,12 @@ package release
 import (
 	"context"
 	"fmt"
-	"net/http"
-	"runtime"
 	"strings"
 
-	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/suse/elemental-lifecycle-manager/internal/registries"
 	"github.com/suse/elemental/v3/pkg/manifest/resolver"
 	"github.com/suse/elemental/v3/pkg/manifest/source"
 	"go.yaml.in/yaml/v3"
@@ -44,18 +42,20 @@ func (s sourceReader) Read(m *source.ReleaseManifestSource) ([]byte, error) {
 
 // ReadURI fetches the OCI image at imageRef and returns the contents of its release manifest file.
 func (s sourceReader) ReadURI(imageRef string) ([]byte, error) {
-	ref, err := name.ParseReference(imageRef)
+	// C60: through the cluster's registry setting (mirrors of the nodes' registries.yaml), else from its registry.
+	cfg, err := registries.FromEnv()
 	if err != nil {
-		return nil, fmt.Errorf("parsing image reference %s: %w", imageRef, err)
+		return nil, err
 	}
 
-	img, err := remote.Image(ref,
-		remote.WithAuthFromKeychain(authn.DefaultKeychain),
-		remote.WithTransport(http.DefaultTransport),
-		remote.WithPlatform(v1.Platform{OS: runtime.GOOS, Architecture: runtime.GOARCH}),
-		remote.WithContext(s.ctx),
-	)
-	if err != nil {
+	var img v1.Image
+	if _, err = cfg.Try(s.ctx, imageRef, func(ref name.Reference, opts ...remote.Option) error {
+		got, err := remote.Image(ref, opts...)
+		if err == nil {
+			img = got
+		}
+		return err
+	}); err != nil {
 		return nil, fmt.Errorf("fetching remote image %s: %w", imageRef, err)
 	}
 

@@ -95,6 +95,29 @@ Component configuration is applied with a release version upgrade, and it can be
 
 > NOTE: `[*].valuesFrom` takes precedence over `[*].values` definitions.
 
+### Private registry
+
+The registry setting of a cluster is its RKE2 `registries.yaml` (mirrors and configs), the file the nodes' container
+runtime pulls every image with: the images of the charts, the Kubernetes upgrade image (`rancher/rke2-upgrade`) and
+the OS image, which the OS plans run as their container and the tool upgrades from (containerd's copy, `--local`).
+The Lifecycle Manager uses the same file for what it fetches itself:
+
+- the release manifest image (`spec.registry:spec.version`), and the facts that the admission webhook and the
+  pre-flight checks read (the OS image is checked as reachable through the mirror);
+- the charts of the release: the Helm Controller does not read `registries.yaml`, so a chart that a mirror has is
+  taken from the mirror (`spec.chart` = its OCI reference there, `spec.plainHTTP` and `spec.insecureSkipTLSVerify` as
+  the file says, `spec.dockerRegistrySecret` = a Secret `elemental-registry-<host>` in `kube-system` with the
+  mirror's credential; annotation `lifecycle.suse.com/chart-mirror`). A chart that no mirror has comes from its
+  repository as before. Layout in the mirror: a chart of an OCI repository keeps its path
+  (`oci://registry.suse.com/edge/charts/metallb` -> `<mirror>/edge/charts/metallb`), a chart of an HTTP repository is
+  `<mirror>/charts/<repository name>/<chart>`; the tag is the version with `+` written as `_`.
+
+Mirror endpoints are tried in their order, then the registry itself, as containerd does; the `rewrite` rules apply.
+An endpoint with a path, and a CA file or client certificate of `configs`, are not used by the Lifecycle Manager.
+The chart reads the nodes' file by default (`registries.fromNode`: an init container copies
+`/etc/rancher/rke2/registries.yaml` into a memory volume for the Lifecycle Manager's user) or a Secret
+(`registries.secretName`, key `registries.yaml`). The file is read again at every use.
+
 ## Status
 
 | Field               | Description                                                                             |

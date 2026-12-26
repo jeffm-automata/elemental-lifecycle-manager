@@ -40,6 +40,7 @@ import (
 	helmv1 "github.com/k3s-io/helm-controller/pkg/apis/helm.cattle.io/v1"
 	lifecyclev1alpha1 "github.com/suse/elemental-lifecycle-manager/api/v1alpha1"
 	"github.com/suse/elemental-lifecycle-manager/internal/helm"
+	"github.com/suse/elemental-lifecycle-manager/internal/registries"
 	"github.com/suse/elemental-lifecycle-manager/internal/upgrade"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 )
@@ -89,6 +90,10 @@ type HelmReconciler struct {
 	componentsOnly bool
 	// JobFailure reads the reason of a failed chart Job. Optional.
 	JobFailure JobFailureReader
+	// Registries reads the cluster's registry setting (C60). Optional: the file that registries.FileEnv names.
+	Registries func() (*registries.Config, error)
+	// ChartAvailable reports whether a chart is at a mirror endpoint (C60). Optional: a read of the registry.
+	ChartAvailable func(ctx context.Context, ep registries.Endpoint) bool
 }
 
 // NewPriorityHelmReconciler returns a Helm reconciler that handles the upgrade for charts from the priority upgrade phase.
@@ -365,7 +370,7 @@ func withDetail(err error, detail string) error {
 
 // createHelmChartFromRelease creates a HelmChart CR from an existing Helm release.
 func (r *HelmReconciler) createHelmChartFromRelease(ctx context.Context, chartConfig *upgrade.HelmChartConfig, release *helm.ReleaseInfo) error {
-	helmChart, err := r.buildHelmChart(chartConfig, release.Namespace)
+	helmChart, err := r.buildHelmChart(ctx, chartConfig, release.Namespace)
 	if err != nil {
 		return fmt.Errorf("building HelmChart: %w", err)
 	}
@@ -426,6 +431,10 @@ func (r *HelmReconciler) updateHelmChart(ctx context.Context, chartConfig *upgra
 		existing.Spec.Repo = repoURL.String()
 	}
 
+	if err := r.applyChartSource(ctx, chartConfig, existing); err != nil {
+		return fmt.Errorf("choosing the source of chart %q: %w", chart.GetName(), err)
+	}
+
 	if err := r.resolveHelmChartValues(existing, chartConfig); err != nil {
 		return fmt.Errorf("resolving HelmChart values: %w", err)
 	}
@@ -460,7 +469,7 @@ func retryInsteadOf(policy helmv1.FailurePolicy) bool {
 }
 
 // buildHelmChart creates a HelmChart resource from the manifest chart definition.
-func (r *HelmReconciler) buildHelmChart(chartConfig *upgrade.HelmChartConfig, targetNamespace string) (*helmv1.HelmChart, error) {
+func (r *HelmReconciler) buildHelmChart(ctx context.Context, chartConfig *upgrade.HelmChartConfig, targetNamespace string) (*helmv1.HelmChart, error) {
 	chart := chartConfig.Chart
 	name := chart.GetName()
 	repoURL, err := r.resolveRepositoryURL(chartConfig)
@@ -502,6 +511,10 @@ func (r *HelmReconciler) buildHelmChart(chartConfig *upgrade.HelmChartConfig, ta
 	} else {
 		helmChart.Spec.Chart = chart.Chart
 		helmChart.Spec.Repo = repoURL.String()
+	}
+
+	if err := r.applyChartSource(ctx, chartConfig, helmChart); err != nil {
+		return nil, fmt.Errorf("choosing the source of chart %q: %w", chart.GetName(), err)
 	}
 
 	if err := r.resolveHelmChartValues(helmChart, chartConfig); err != nil {

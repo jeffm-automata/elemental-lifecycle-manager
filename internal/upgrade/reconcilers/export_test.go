@@ -16,6 +16,19 @@ limitations under the License.
 */
 package reconcilers
 
+import (
+	"context"
+
+	helmv1 "github.com/k3s-io/helm-controller/pkg/apis/helm.cattle.io/v1"
+
+	"github.com/suse/elemental-lifecycle-manager/internal/upgrade"
+)
+
 // TakesEveryWorker exposes takesEveryWorker to the tests of the package.
 var TakesEveryWorker = takesEveryWorker
 var PlanReasonJobFailed = planReasonJobFailed
+
+// ApplyChartSource exposes applyChartSource to the tests of the package (C60).
+func (r *HelmReconciler) ApplyChartSource(ctx context.Context, chartConfig *upgrade.HelmChartConfig, helmChart *helmv1.HelmChart) error {
+	return r.applyChartSource(ctx, chartConfig, helmChart)
+}

@@ -37,6 +37,7 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	lifecyclev1alpha1 "github.com/suse/elemental-lifecycle-manager/api/v1alpha1"
+	"github.com/suse/elemental-lifecycle-manager/internal/registries"
 )
 
 const releaseManifestPath = "release_manifest.yaml"
@@ -99,13 +100,23 @@ func ImageRef(registry, version string) string {
 func ReadFacts(ctx context.Context, registry, version string) (*Facts, error) {
 	imageRef := ImageRef(registry, version)
 
-	ref, err := name.ParseReference(imageRef)
-	if err != nil {
+	if _, err := name.ParseReference(imageRef); err != nil {
 		return nil, fmt.Errorf("parsing image reference %s: %w", imageRef, err)
 	}
 
-	desc, err := remote.Get(ref, remoteOptions(ctx)...)
+	// C60: through the cluster's registry setting (mirrors of the nodes' registries.yaml), else from its registry.
+	cfg, err := registries.FromEnv()
 	if err != nil {
+		return nil, err
+	}
+	var desc *remote.Descriptor
+	if _, err = cfg.Try(ctx, imageRef, func(ref name.Reference, opts ...remote.Option) error {
+		got, err := remote.Get(ref, opts...)
+		if err == nil {
+			desc = got
+		}
+		return err
+	}); err != nil {
 		return nil, fmt.Errorf("fetching remote image %s: %w", imageRef, err)
 	}
 
@@ -200,17 +211,27 @@ func extractReleaseManifest(img v1.Image) ([]byte, error) {
 
 // ImageReachable reports whether the manifest of the given image can be read from its registry, without
 // pulling the image. A nil error means that it can.
+//
+// C60: the image is looked for through the cluster's registry setting (the mirrors of the nodes' registries.yaml)
+// first, as the nodes' container runtime pulls it.
 func ImageReachable(ctx context.Context, imageRef string) error {
-	ref, err := name.ParseReference(strings.TrimPrefix(imageRef, "oci://"))
-	if err != nil {
+	if _, err := name.ParseReference(strings.TrimPrefix(imageRef, "oci://")); err != nil {
 		return fmt.Errorf("parsing image reference %s: %w", imageRef, err)
 	}
 
-	if _, err = remote.Head(ref, remoteOptions(ctx)...); err != nil {
-		// Some registries do not answer HEAD requests for manifests.
-		if _, getErr := remote.Get(ref, remoteOptions(ctx)...); getErr != nil {
-			return fmt.Errorf("reading %s: %w", imageRef, getErr)
+	cfg, err := registries.FromEnv()
+	if err != nil {
+		return err
+	}
+	if _, err = cfg.Try(ctx, imageRef, func(ref name.Reference, opts ...remote.Option) error {
+		if _, err := remote.Head(ref, opts...); err != nil {
+			// Some registries do not answer HEAD requests for manifests.
+			_, getErr := remote.Get(ref, opts...)
+			return getErr
 		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("reading %s: %w", imageRef, err)
 	}
 
 	return nil

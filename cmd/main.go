@@ -21,6 +21,7 @@ import (
 	"context"
 	"crypto/tls"
 	"flag"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -52,6 +53,7 @@ import (
 	"github.com/suse/elemental-lifecycle-manager/internal/nodeprobe"
 	"github.com/suse/elemental-lifecycle-manager/internal/plan"
 	"github.com/suse/elemental-lifecycle-manager/internal/preflight"
+	"github.com/suse/elemental-lifecycle-manager/internal/registries"
 	"github.com/suse/elemental-lifecycle-manager/internal/release"
 	"github.com/suse/elemental-lifecycle-manager/internal/upgrade"
 	"github.com/suse/elemental-lifecycle-manager/internal/upgrade/reconcilers"
@@ -78,6 +80,20 @@ func main() {
 	// The same binary is the probe that a plan runs on every node, see internal/nodeprobe.
 	if len(os.Args) > 1 && os.Args[1] == nodeprobe.Subcommand {
 		nodeprobe.Run("/host")
+		return
+	}
+	// C60: the chart's init container hands the nodes' registries file to the Lifecycle Manager's user.
+	if len(os.Args) == 6 && os.Args[1] == registries.CopySubcommand {
+		uid, errU := strconv.Atoi(os.Args[4])
+		gid, errG := strconv.Atoi(os.Args[5])
+		if errU != nil || errG != nil {
+			fmt.Fprintln(os.Stderr, "usage: manager copy-registries <source> <destination> <uid> <gid>")
+			os.Exit(2)
+		}
+		if err := registries.Copy(os.Args[2], os.Args[3], uid, gid); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 		return
 	}
 

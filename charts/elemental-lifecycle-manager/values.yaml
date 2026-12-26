@@ -201,3 +201,14 @@ extraArgs: []
 extraEnv: []
 extraVolumes: []
 extraVolumeMounts: []
+
+# C60: the registry setting of the cluster for what the Lifecycle Manager fetches itself: the release manifest, the
+# facts that the admission webhook and the pre-flight checks read, and the charts (the Helm Controller does not read
+# the nodes' registries.yaml; a chart that a mirror has is taken from it). The images (OS image included) are pulled by
+# the nodes' container runtime, which reads the file anyway. The format is RKE2's registries.yaml (mirrors, configs).
+registries:
+  # Read the nodes' file: the host directory below is mounted read-only and only registries.yaml in it is read.
+  fromNode: true
+  nodeDirectory: /etc/rancher/rke2
+  # Or a Secret of the Lifecycle Manager's namespace with the key registries.yaml; it takes precedence over fromNode.
+  secretName: ""

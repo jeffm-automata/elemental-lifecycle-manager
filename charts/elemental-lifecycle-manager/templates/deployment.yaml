@@ -49,6 +49,10 @@ spec:
       {{- with .Values.extraArgs }}
       {{- $args = concat $args . }}
       {{- end }}
+      {{- with include "elemental-lifecycle-manager.registriesInit" . }}
+      initContainers:
+        {{- . | nindent 8 }}
+      {{- end }}
       containers:
         - name: manager
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
@@ -60,6 +64,10 @@ spec:
           env:
             - name: LCM_CHART_VERSION
               value: {{ .Chart.Version | quote }}
+            {{- if include "elemental-lifecycle-manager.registriesVolume" . }}
+            - name: ELEMENTAL_REGISTRIES_FILE
+              value: /etc/elemental/registries/registries.yaml
+            {{- end }}
             {{- if .Values.nodeProbe.enabled }}
             - name: LCM_IMAGE
               value: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
@@ -156,8 +164,13 @@ spec:
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          {{- if or .Values.webhook.enabled (and .Values.metrics.enabled .Values.metrics.secure) .Values.extraVolumeMounts }}
+          {{- if or .Values.webhook.enabled (and .Values.metrics.enabled .Values.metrics.secure) .Values.extraVolumeMounts (include "elemental-lifecycle-manager.registriesVolume" .) }}
           volumeMounts:
+            {{- if include "elemental-lifecycle-manager.registriesVolume" . }}
+            - mountPath: /etc/elemental/registries
+              name: registries
+              readOnly: true
+            {{- end }}
             {{- if .Values.webhook.enabled }}
             - mountPath: /tmp/k8s-webhook-server/serving-certs
               name: cert
@@ -184,8 +197,11 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- if or .Values.webhook.enabled (and .Values.metrics.enabled .Values.metrics.secure) .Values.extraVolumes }}
+      {{- if or .Values.webhook.enabled (and .Values.metrics.enabled .Values.metrics.secure) .Values.extraVolumes (include "elemental-lifecycle-manager.registriesVolume" .) }}
       volumes:
+        {{- with include "elemental-lifecycle-manager.registriesVolume" . }}
+        {{- . | nindent 8 }}
+        {{- end }}
         {{- if .Values.webhook.enabled }}
         - name: cert
           secret:

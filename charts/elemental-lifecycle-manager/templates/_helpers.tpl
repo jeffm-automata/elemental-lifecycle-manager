@@ -197,3 +197,60 @@ Renders selector labels shared by the Deployment pod template and Services.
 app.kubernetes.io/name: {{ include "elemental-lifecycle-manager.name" . | quote }}
 app.kubernetes.io/instance: {{ .Release.Name | quote }}
 {{- end -}}
+
+{{/*
+C60: the volumes with the cluster's registry setting (RKE2 registries.yaml) that the Lifecycle Manager reads for what it
+fetches itself (release manifest, pre-flight reads, charts). With registries.secretName: that Secret (key
+registries.yaml). Else with registries.fromNode: the nodes' directory /etc/rancher/rke2, read-only and only by the init
+container, which copies registries.yaml (root's, mode 0600 on the node) into a memory volume for the Lifecycle
+Manager's user. Empty when neither.
+*/}}
+{{- define "elemental-lifecycle-manager.registriesVolume" -}}
+{{- $r := .Values.registries | default dict -}}
+{{- if $r.secretName -}}
+- name: registries
+  secret:
+    secretName: {{ $r.secretName }}
+    items:
+      - key: registries.yaml
+        path: registries.yaml
+{{- else if $r.fromNode -}}
+- name: registries
+  emptyDir:
+    medium: Memory
+    sizeLimit: 1Mi
+- name: registries-node
+  hostPath:
+    path: {{ $r.nodeDirectory | default "/etc/rancher/rke2" }}
+    type: Directory
+{{- end -}}
+{{- end -}}
+
+{{/*
+C60: the init container that copies the nodes' registries.yaml for the Lifecycle Manager (registries.fromNode).
+*/}}
+{{- define "elemental-lifecycle-manager.registriesInit" -}}
+{{- $r := .Values.registries | default dict -}}
+{{- if and $r.fromNode (not $r.secretName) -}}
+- name: registries
+  image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+  imagePullPolicy: {{ .Values.image.pullPolicy }}
+  args: ["copy-registries", "/host-rke2/registries.yaml", "/etc/elemental/registries/registries.yaml", "65532", "65532"]
+  securityContext:
+    runAsUser: 0
+    runAsNonRoot: false
+    readOnlyRootFilesystem: true
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop:
+        - ALL
+      add:
+        - CHOWN
+  volumeMounts:
+    - mountPath: /host-rke2
+      name: registries-node
+      readOnly: true
+    - mountPath: /etc/elemental/registries
+      name: registries
+{{- end -}}
+{{- end -}}

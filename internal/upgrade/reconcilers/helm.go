@@ -244,6 +244,18 @@ func (r *HelmReconciler) reconcileChart(ctx context.Context, chartConfig *upgrad
 		return helm.ChartStateInProgress, "", r.updateHelmChart(ctx, chartConfig, existing)
 	}
 
+	// A chart whose version and values stay the same still has to come from the mirror once the registry setting has
+	// one with the chart (L58: the CRD chart kept its repository while the Lifecycle Manager chart was moved). The
+	// Helm Controller runs a chart's job again whenever its job template changes, as an RKE2 upgrade does.
+	outdated, err := r.chartSourceOutdated(ctx, chartConfig, existing)
+	if err != nil {
+		return helm.ChartStateUnknown, "", fmt.Errorf("checking the source of chart %q: %w", chartName, err)
+	}
+	if outdated {
+		logger.Info("Updating the source of HelmChart to the registry setting", "chart", chartName, "version", chart.Version)
+		return helm.ChartStateInProgress, "", r.updateHelmChart(ctx, chartConfig, existing)
+	}
+
 	if r.componentsOnly {
 		// With the failure policy retry the job of the Helm Controller ends without an error when "helm upgrade"
 		// has failed, and is started again, every minute. What Helm recorded for the release is what tells.

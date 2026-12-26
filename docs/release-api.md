@@ -113,6 +113,11 @@ The Lifecycle Manager uses the same file for what it fetches itself:
   repository as before. Layout in the mirror: a chart of an OCI repository keeps its path
   (`oci://registry.suse.com/edge/charts/metallb` -> `<mirror>/edge/charts/metallb`), a chart of an HTTP repository is
   `<mirror>/charts/<repository name>/<chart>`; the tag is the version with `+` written as `_`.
+  This holds for every chart the Lifecycle Manager upgrades, also one whose version and values a release does not
+  change: such a HelmChart is pointed at the mirror once (its job runs again, at the same version) and then left
+  alone; it goes back to its repository when the setting has no mirror any more. The `system-upgrade-controller`
+  chart is an exception while Rancher manages the cluster: Rancher installs its own controller, and the Lifecycle
+  Manager leaves the release's HelmChart to it (annotation `helmcharts.helm.cattle.io/unmanaged`), source included.
 
 Mirror endpoints are tried in their order, then the registry itself, as containerd does; the `rewrite` rules apply.
 An endpoint with a path, and a CA file or client certificate of `configs`, are not used by the Lifecycle Manager.

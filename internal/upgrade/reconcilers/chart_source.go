@@ -135,6 +135,36 @@ func (r *HelmReconciler) applyChartSource(ctx context.Context, chartConfig *upgr
 	return nil
 }
 
+// chartSourceOutdated reports whether a HelmChart that is otherwise up to date names another source than
+// applyChartSource would choose for it now: a mirror of the registry setting has the chart and the HelmChart does not
+// name a mirror yet, or it names one and the setting has no mirror any more. A HelmChart that names a mirror while the
+// setting has mirrors is left as it is, so that the mirror is not asked again on every pass; one that names no mirror
+// is compared only when the setting has mirrors, so that a cluster without one is never touched.
+func (r *HelmReconciler) chartSourceOutdated(ctx context.Context, chartConfig *upgrade.HelmChartConfig, existing *helmv1.HelmChart) (bool, error) {
+	loadRegistries := r.Registries
+	if loadRegistries == nil {
+		loadRegistries = registries.FromEnv
+	}
+	cfg, err := loadRegistries()
+	if err != nil {
+		return false, fmt.Errorf("reading the registry setting: %w", err)
+	}
+	_, mirrored := existing.Annotations[ChartMirrorAnnotation]
+	switch {
+	case mirrored && cfg.HasMirrors(), !mirrored && !cfg.HasMirrors():
+		return false, nil
+	case mirrored:
+		// The setting has no mirror any more: the chart goes back to its repository.
+		return true, nil
+	}
+	desired := existing.DeepCopy()
+	if err := r.applyChartSource(ctx, chartConfig, desired); err != nil {
+		return false, err
+	}
+	_, nowMirrored := desired.Annotations[ChartMirrorAnnotation]
+	return nowMirrored, nil
+}
+
 // ensureRegistrySecret writes the credential of a mirror host as a docker config Secret for the Helm Controller's job
 // and returns its name.
 func (r *HelmReconciler) ensureRegistrySecret(ctx context.Context, ep registries.Endpoint) (string, error) {

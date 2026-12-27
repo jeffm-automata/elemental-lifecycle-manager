@@ -487,7 +487,9 @@ func (p *SUCPlanReconciler) holdForController(ctx context.Context, node *corev1.
 func (p *SUCPlanReconciler) releaseControllerHold(ctx context.Context, node *corev1.Node) error {
 	planName := node.Annotations[UpgradeControllerHoldAnnotation]
 	patch := client.MergeFrom(node.DeepCopy())
-	if planName != "" && node.Labels[upgradeapi.LabelPlanName(planName)] == planNodeDisabled {
+	// L64: the label stays while the step guard still holds the node for the same plan (hold_owners.go).
+	if planName != "" && node.Labels[upgradeapi.LabelPlanName(planName)] == planNodeDisabled &&
+		!heldByAnotherOwner(node, planName, holdByControllerMove) {
 		delete(node.Labels, upgradeapi.LabelPlanName(planName))
 	}
 	if node.Annotations[UpgradeControllerCordonAnnotation] == cordonedByMove {

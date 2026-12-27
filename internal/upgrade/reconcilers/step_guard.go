@@ -475,14 +475,17 @@ func (s *Spreader) letGo(ctx context.Context, scene *stepScene, keep map[string]
 		}
 		patch := client.MergeFrom(node.DeepCopy())
 		label := upgradeapi.LabelPlanName(scene.name)
-		if node.Labels[label] == planNodeDisabled {
+		// L64: the label stays while the system-upgrade-controller move still holds the node (hold_owners.go).
+		stillHeld := heldByAnotherOwner(node, scene.name, holdByStepGuard)
+		if node.Labels[label] == planNodeDisabled && !stillHeld {
 			delete(node.Labels, label)
 		}
 		node.Annotations[SpreadStepHoldAnnotation] = scene.name + stepReleased
 		if err := s.Client.Patch(ctx, node, patch); err != nil {
 			return fmt.Errorf("letting plan %q take node %q: %w", scene.name, node.Name, err)
 		}
-		log.FromContext(ctx).Info("A node held back from a step of the plan is let go", "plan", scene.name, "node", node.Name)
+		log.FromContext(ctx).Info("A node held back from a step of the plan is let go", "plan", scene.name, "node", node.Name,
+			"stillHeldBy", holdOwners(node, scene.name))
 		guard.InProgress = true
 	}
 	return nil

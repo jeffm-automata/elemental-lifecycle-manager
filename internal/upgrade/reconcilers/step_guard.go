@@ -72,6 +72,15 @@ type stepRisk struct {
 	waiting string
 }
 
+// stepMoveKey names the moves made for one Deployment before a step of one plan. The moves are kept per plan: the
+// guard runs for every plan of a phase in one pass, and a plan that takes one node at a time must not make the guard
+// forget a move made for the next plan (lab run L62: the control plane plan's pass forgot the move made for the worker
+// plan a moment before, and the worker plan was created while the moved replica was still starting).
+type stepMoveKey struct {
+	plan       string
+	deployment types.NamespacedName
+}
+
 // stepScene is what one pass of GuardStep looks at for one plan.
 type stepScene struct {
 	scene  *controllerScene
@@ -187,7 +196,7 @@ func (s *Spreader) guardStep(ctx context.Context, desired *upgradecattlev1.Plan)
 			return guard, err
 		}
 	}
-	s.forgetStepMoves(risks)
+	s.forgetStepMoves(desired.Name, risks)
 	if len(risks) == 0 {
 		s.clearStepWait(desired.Name)
 		return guard, s.letGo(ctx, scene, nil, &guard)
@@ -197,7 +206,7 @@ func (s *Spreader) guardStep(ctx context.Context, desired *upgradecattlev1.Plan)
 	outside := slices.DeleteFunc(slices.Clone(nodes.Items), func(node corev1.Node) bool { return scene.inStep[node.Name] })
 	var moving []string
 	for i := range risks {
-		if description, ok := s.moveOutOfStep(ctx, &risks[i], outside); ok {
+		if description, ok := s.moveOutOfStep(ctx, desired.Name, &risks[i], outside); ok {
 			moving = append(moving, description)
 		}
 	}
@@ -331,8 +340,10 @@ func (s *Spreader) stepRisks(ctx context.Context, inStep map[string]bool, concur
 		onNodes = slices.Compact(onNodes)
 
 		if len(ready) < 2 {
-			// A replica that was just moved is starting: still at risk until it is ready somewhere.
-			if waiting != "" && len(ready) == 1 && inStep[onNodes[0]] && s.movedForStep(key) {
+			// A replica is starting (one that was just moved, or replaced after a drain) and the only ready one runs on
+			// a node of the step: still at risk until the new one is ready. This does not depend on a move this process
+			// remembers, so it also holds after the Lifecycle Manager itself was restarted.
+			if waiting != "" && len(ready) == 1 && inStep[onNodes[0]] {
 				risks = append(risks, stepRisk{key: key, spec: &deployment.Spec.Template.Spec, ready: ready, nodes: onNodes, waiting: waiting})
 			}
 			continue
@@ -349,7 +360,8 @@ func (s *Spreader) stepRisks(ctx context.Context, inStep map[string]bool, concur
 // moveOutOfStep evicts the newest ready replica of a Deployment at risk when a node outside the step can run it, and
 // returns a description and true while a move is under way or may be made later, false when the Deployment cannot be
 // moved (it is then grouped).
-func (s *Spreader) moveOutOfStep(ctx context.Context, risk *stepRisk, outside []corev1.Node) (string, bool) {
+func (s *Spreader) moveOutOfStep(ctx context.Context, planName string, risk *stepRisk, outside []corev1.Node) (string, bool) {
+	moveKey := stepMoveKey{planName, risk.key}
 	if risk.waiting != "" {
 		return risk.waiting, true
 	}
@@ -357,7 +369,7 @@ func (s *Spreader) moveOutOfStep(ctx context.Context, risk *stepRisk, outside []
 		return "", false
 	}
 	where := fmt.Sprintf("%s: all %d ready replicas on nodes %s", risk.key, len(risk.ready), strings.Join(risk.nodes, ", "))
-	switch s.mayMoveForStep(risk.key) {
+	switch s.mayMoveForStep(moveKey) {
 	case moveGivenUp:
 		return "", false
 	case moveTooSoon:
@@ -375,8 +387,8 @@ func (s *Spreader) moveOutOfStep(ctx context.Context, risk *stepRisk, outside []
 		return where, true
 	}
 	s.mu.Lock()
-	s.stepLastMove[risk.key] = s.now()
-	s.stepMoves[risk.key]++
+	s.stepLastMove[moveKey] = s.now()
+	s.stepMoves[moveKey]++
 	s.mu.Unlock()
 	// The replicas that stay are those to keep ready if the step is taken before the replacement is ready elsewhere.
 	risk.ready = slices.DeleteFunc(risk.ready, func(pod *corev1.Pod) bool { return pod == newest })
@@ -392,7 +404,7 @@ func (s *Spreader) moveOutOfStep(ctx context.Context, risk *stepRisk, outside []
 }
 
 // mayMoveForStep is mayMove for the moves of GuardStep, which are counted apart from those of Spread.
-func (s *Spreader) mayMoveForStep(key types.NamespacedName) moveDecision {
+func (s *Spreader) mayMoveForStep(key stepMoveKey) moveDecision {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.initStepMaps()
@@ -409,20 +421,13 @@ func (s *Spreader) mayMoveForStep(key types.NamespacedName) moveDecision {
 	return moveAllowed
 }
 
-func (s *Spreader) movedForStep(key types.NamespacedName) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.initStepMaps()
-	return s.stepMoves[key] > 0
-}
-
-// forgetStepMoves forgets the moves of the Deployments that are not at risk any more.
-func (s *Spreader) forgetStepMoves(risks []stepRisk) {
+// forgetStepMoves forgets the moves made for the plan of the Deployments that are not at risk for it any more.
+func (s *Spreader) forgetStepMoves(planName string, risks []stepRisk) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.initStepMaps()
 	for key := range s.stepMoves {
-		if !slices.ContainsFunc(risks, func(r stepRisk) bool { return r.key == key }) {
+		if key.plan == planName && !slices.ContainsFunc(risks, func(r stepRisk) bool { return r.key == key.deployment }) {
 			delete(s.stepMoves, key)
 		}
 	}
@@ -430,8 +435,8 @@ func (s *Spreader) forgetStepMoves(risks []stepRisk) {
 
 func (s *Spreader) initStepMaps() {
 	if s.stepMoves == nil {
-		s.stepMoves = map[types.NamespacedName]int{}
-		s.stepLastMove = map[types.NamespacedName]time.Time{}
+		s.stepMoves = map[stepMoveKey]int{}
+		s.stepLastMove = map[stepMoveKey]time.Time{}
 	}
 	if s.holdSince == nil {
 		s.holdSince = map[string]time.Time{}

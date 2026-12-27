@@ -167,6 +167,29 @@ var _ = Describe("Spreader.GuardStep (L62: the nodes one step of a plan takes to
 		Expect(held(stepW1) || held(stepW2)).To(BeFalse())
 	})
 
+	It("keeps holding the creation while the moved replica starts, also when the control plane plan is guarded in the same pass", func() {
+		// The OS phase calls GuardStep for every plan of a pass, the control plane plan (concurrency 1) first. In lab run
+		// L62 that call forgot the move made for the worker plan, which was then created 2 s after the eviction, while
+		// the moved replica was still starting: cluster DNS failed for up to 5 s in a row when the drain evicted the other.
+		controlPlane := &upgradecattlev1.Plan{ObjectMeta: metav1.ObjectMeta{Namespace: plan.Namespace, Name: "os-control-plane"}}
+		controlPlane.Spec.Concurrency = 1
+		controlPlane.Spec.NodeSelector = &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{
+			Key: plan.ControlPlaneLabel, Operator: metav1.LabelSelectorOpExists,
+		}}}
+
+		Expect(spreader.GuardStep(ctx, controlPlane)).To(Equal(reconcilers.StepGuard{}))
+		Expect(spreader.GuardStep(ctx, workerPlan(2)).Hold).NotTo(BeNil())
+		Expect(dnsPods()).To(ConsistOf("coredns-a@w1"))
+
+		// The replacement is scheduled on a control plane node and not ready yet.
+		Expect(fakeClient.Create(ctx, newAgentPod(dnsNamespace, dnsName, "coredns-c", spreadCP2, now, false))).To(Succeed())
+		now = now.Add(3 * time.Second)
+		Expect(spreader.GuardStep(ctx, controlPlane)).To(Equal(reconcilers.StepGuard{}))
+		guard := spreader.GuardStep(ctx, workerPlan(2))
+		Expect(guard.Hold).NotTo(BeNil(), "the worker plan is not created while the moved replica starts")
+		Expect(guard.Hold.Message).To(ContainSubstring("1 pod(s) starting or stopping"))
+	})
+
 	It("holds one node back when no node outside the step can run a replica, and never holds the plan's creation for it", func() {
 		pinToWorkers()
 		guard := spreader.GuardStep(ctx, workerPlan(2))

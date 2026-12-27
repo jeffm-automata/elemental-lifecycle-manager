@@ -154,6 +154,8 @@ prePull:
 # in one step every node that runs the ready replicas of any Deployment of the cluster: a replica is moved out first
 # (within "wait"), or one of those nodes is held back from the step. "none" switches this off as well. In lab run L61
 # (3 + 2, workerConcurrency 2) cluster DNS had no ready replica for 32 s while both workers drained together.
+# CARRIED BUILD (0.3.1-e3p.31, L62): the moves are kept per plan (0.3.1-e3p.30 forgot a move for the worker plan when it
+# guarded the control plane plan in the same pass, and created the worker plan while the moved replica was starting).
 spread:
   deployments: null
   wait: null

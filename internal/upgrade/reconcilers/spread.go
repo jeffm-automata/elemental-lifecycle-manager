@@ -141,6 +141,9 @@ type Spreader struct {
 	lastMove  map[types.NamespacedName]time.Time
 	moves     map[types.NamespacedName]int
 	holdSince map[string]time.Time
+	// stepMoves and stepLastMove count the moves of GuardStep, apart from those of Spread.
+	stepMoves    map[types.NamespacedName]int
+	stepLastMove map[types.NamespacedName]time.Time
 }
 
 func (s *Spreader) now() time.Time {

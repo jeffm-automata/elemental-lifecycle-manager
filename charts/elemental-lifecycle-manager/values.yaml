@@ -149,6 +149,11 @@ prePull:
 #
 # CARRIED BUILD (0.3.1-e3p.19, R3FIX4): new. In lab run L25 both replicas of the Rancher cluster agent ran on one node;
 # its drain stopped both and Rancher showed the cluster "unavailable" for 41 s.
+#
+# CARRIED BUILD (0.3.1-e3p.30, L62): a plan that takes several nodes at a time (workerConcurrency above 1) does not take
+# in one step every node that runs the ready replicas of any Deployment of the cluster: a replica is moved out first
+# (within "wait"), or one of those nodes is held back from the step. "none" switches this off as well. In lab run L61
+# (3 + 2, workerConcurrency 2) cluster DNS had no ready replica for 32 s while both workers drained together.
 spread:
   deployments: null
   wait: null

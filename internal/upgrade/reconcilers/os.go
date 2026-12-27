@@ -508,6 +508,17 @@ func (r *OSReconciler) Reconcile(ctx context.Context, config *upgrade.Config) (*
 			}
 		}
 
+		// A plan that takes several nodes at a time does not take, in one step, every node that runs the ready
+		// replicas of a Deployment (lab run L61: cluster DNS without a ready replica for 32 s).
+		step := r.Spread.GuardStep(ctx, p)
+		if step.Hold != nil {
+			if !concurrent {
+				return step.Hold, nil
+			}
+			pending = combinePlanStatus(pending, step.Hold)
+			continue
+		}
+
 		result, err := r.sucReconciler.Reconcile(ctx, p)
 		if err != nil {
 			return nil, fmt.Errorf("reconciling OS upgrade plan %q: %w", p.Name, err)
@@ -517,6 +528,7 @@ func (r *OSReconciler) Reconcile(ctx context.Context, config *upgrade.Config) (*
 			// The plan has upgraded the nodes it was limited to; the others are not pulled yet. It is not complete.
 			result.Status = scope.waiting
 		}
+		result.Status = step.apply(p.Name, result.Status)
 
 		if result.Status.State != lifecyclev1alpha1.PlanComplete {
 			// With a single control plane node the plans are reconciled in sequence: return the current status

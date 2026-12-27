@@ -168,10 +168,18 @@ func (r *KubernetesReconciler) Reconcile(ctx context.Context, config *upgrade.Co
 
 	// Reconcile each plan in the prepared list.
 	for i, p := range plans {
+		// A plan that takes several nodes at a time does not take, in one step, every node that runs the ready
+		// replicas of a Deployment (see Spreader.GuardStep).
+		step := r.Spread.GuardStep(ctx, p)
+		if step.Hold != nil {
+			return step.Hold, nil
+		}
+
 		result, err := r.sucReconciler.Reconcile(ctx, p)
 		if err != nil {
 			return nil, fmt.Errorf("reconciling Kubernetes upgrade plan %q: %w", p.Name, err)
 		}
+		result.Status = step.apply(p.Name, result.Status)
 
 		// If the plan is not in a 'Complete' status, return its current status.
 		// This ensures that we do not start any reconciliation of another plan before the

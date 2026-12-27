@@ -49,6 +49,14 @@ const SpreadStepHoldAnnotation = "lifecycle.suse.com/spread-step-hold"
 // stepReleased is the suffix of SpreadStepHoldAnnotation on a node that was held and let go.
 const stepReleased = "/released"
 
+// stepMaxMoves is the number of replicas of one Deployment that GuardStep evicts before one step of a plan. One move
+// that works ends the risk: the replacement runs outside the step, and the Deployment is no longer at risk. When the
+// Deployment is still at risk once the replacement is ready, the scheduler has placed it on a node of the step again,
+// and it sees the same nodes on the next try. In lab run L64 (1 + 3, worker concurrency 2: every worker in the step)
+// the guard moved cluster DNS and the probes three times each between the workers, 9 evictions in 3 rounds per run,
+// and then held a node back all the same. The guard now holds a node back after the first move that did not help.
+const stepMaxMoves = 1
+
 // StepGuard is the outcome of Spreader.GuardStep for one plan.
 type StepGuard struct {
 	// Hold is reported instead of creating the plan, while replicas are moved off the nodes it would take together.
@@ -122,10 +130,10 @@ func (s *stepScene) isMine(name string) bool {
 // For each Deployment at risk, in this order:
 //
 //  1. Move: the newest ready replica is evicted (the eviction API, so a PodDisruptionBudget is respected), when a node
-//     outside the step can run it, at most once per Spreader.Interval and spreadMaxMoves times in a row. A plan that
-//     does not exist yet is not created while a move is under way, for at most Spreader.Wait.
-//  2. Group: when it cannot be moved (no node outside the step can run it, the moves were given up, or the wait is
-//     over), one node of its replicas that the plan is not upgrading is held back from the plan with the plan's
+//     outside the step can run it, once (stepMaxMoves). A plan that does not exist yet is not created while a move is
+//     under way, for at most Spreader.Wait.
+//  2. Group: when it cannot be moved (no node outside the step can run it, the replacement of the move came back to a
+//     node of the step, or the wait is over), one node of its replicas that the plan is not upgrading is held back from the plan with the plan's
 //     disabled label (the system-upgrade-controller's own way to skip a node) and SpreadStepHoldAnnotation. The plan
 //     takes its other nodes first, at its full concurrency. The node is let go as soon as letting it go puts no
 //     Deployment at risk, e.g. after a replica was evicted from a node of the step and started elsewhere.
@@ -369,11 +377,11 @@ func (s *Spreader) moveOutOfStep(ctx context.Context, planName string, risk *ste
 		return "", false
 	}
 	where := fmt.Sprintf("%s: all %d ready replicas on nodes %s", risk.key, len(risk.ready), strings.Join(risk.nodes, ", "))
-	switch s.mayMoveForStep(moveKey) {
-	case moveGivenUp:
+	if s.movedForStep(moveKey) {
+		// The replacement of the move is ready on a node of the step: the scheduler does not place it outside.
+		log.FromContext(ctx).Info("A replica moved off the nodes that an upgrade plan takes together came back to one of them; "+
+			"a node is held back instead", "deployment", risk.key.String(), "nodes", risk.nodes)
 		return "", false
-	case moveTooSoon:
-		return where, true
 	}
 
 	newest := newestPod(risk.ready)
@@ -387,7 +395,6 @@ func (s *Spreader) moveOutOfStep(ctx context.Context, planName string, risk *ste
 		return where, true
 	}
 	s.mu.Lock()
-	s.stepLastMove[moveKey] = s.now()
 	s.stepMoves[moveKey]++
 	s.mu.Unlock()
 	// The replicas that stay are those to keep ready if the step is taken before the replacement is ready elsewhere.
@@ -403,22 +410,13 @@ func (s *Spreader) moveOutOfStep(ctx context.Context, planName string, risk *ste
 	return fmt.Sprintf("%s: moving pod %s off node %s", risk.key, newest.Name, newest.Spec.NodeName), true
 }
 
-// mayMoveForStep is mayMove for the moves of GuardStep, which are counted apart from those of Spread.
-func (s *Spreader) mayMoveForStep(key stepMoveKey) moveDecision {
+// movedForStep: GuardStep has made stepMaxMoves moves for the Deployment and the plan while it stayed at risk. The
+// moves of GuardStep are counted apart from those of Spread.
+func (s *Spreader) movedForStep(key stepMoveKey) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.initStepMaps()
-	if s.stepMoves[key] >= spreadMaxMoves {
-		return moveGivenUp
-	}
-	interval := s.Interval
-	if interval <= 0 {
-		interval = DefaultSpreadInterval
-	}
-	if last, ok := s.stepLastMove[key]; ok && s.now().Sub(last) < interval {
-		return moveTooSoon
-	}
-	return moveAllowed
+	return s.stepMoves[key] >= stepMaxMoves
 }
 
 // forgetStepMoves forgets the moves made for the plan of the Deployments that are not at risk for it any more.
@@ -436,7 +434,6 @@ func (s *Spreader) forgetStepMoves(planName string, risks []stepRisk) {
 func (s *Spreader) initStepMaps() {
 	if s.stepMoves == nil {
 		s.stepMoves = map[stepMoveKey]int{}
-		s.stepLastMove = map[stepMoveKey]time.Time{}
 	}
 	if s.holdSince == nil {
 		s.holdSince = map[string]time.Time{}

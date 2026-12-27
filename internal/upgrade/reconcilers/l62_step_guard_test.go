@@ -253,15 +253,16 @@ var _ = Describe("Spreader.GuardStep (L62: the nodes one step of a plan takes to
 		Expect(guard.Note).To(ContainSubstring("Node w2 is taken although replicas of a Deployment run only on it and on nodes held back: no other node is left for plan os-workers."))
 	})
 
-	It("groups after the wait when the moves do not get a replica out of the step", func() {
+	It("groups after the wait when the moved replica does not get ready", func() {
 		guard := spreader.GuardStep(ctx, workerPlan(2))
 		Expect(guard.Hold).NotTo(BeNil())
-		// The replacement lands on w2 again.
-		Expect(fakeClient.Create(ctx, newAgentPod(dnsNamespace, dnsName, "coredns-f", stepW2, now, true))).To(Succeed())
+		// The replacement is placed on w2 again and does not get ready. (One that is ready on a node of the step again is
+		// grouped at once, without a second move: l66_step_moves_test.go.)
+		Expect(fakeClient.Create(ctx, newAgentPod(dnsNamespace, dnsName, "coredns-f", stepW2, now, false))).To(Succeed())
 		now = now.Add(30 * time.Second)
 		guard = spreader.GuardStep(ctx, workerPlan(2))
 		Expect(guard.Hold).NotTo(BeNil())
-		Expect(guard.Hold.Message).To(ContainSubstring("all 2 ready replicas on nodes w1, w2"))
+		Expect(guard.Hold.Message).To(ContainSubstring("1 pod(s) starting or stopping"))
 
 		now = now.Add(3 * time.Minute)
 		guard = spreader.GuardStep(ctx, workerPlan(2))

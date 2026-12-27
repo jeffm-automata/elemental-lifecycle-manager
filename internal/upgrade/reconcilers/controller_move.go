@@ -190,9 +190,13 @@ func (s *controllerScene) toTake(node *corev1.Node) bool {
 	return !s.heldByOthers(node)
 }
 
-// heldByOthers: the node carries the plan's disabled label, and not for the system-upgrade-controller.
+// heldByOthers: the node carries the plan's disabled label, and not for the system-upgrade-controller nor for the step
+// guard. A hold of the step guard is shared (hold_owners.go): the controller's node is held for the controller as well,
+// so that the guard letting it go does not let the plan take it with the controller on it (lab run L64 run B: the guard
+// held the controller's node first, the controller move took it for somebody else's and did not hold it).
 func (s *controllerScene) heldByOthers(node *corev1.Node) bool {
-	return node.Labels[upgradeapi.LabelPlanName(s.plan.Name)] == planNodeDisabled && node.Annotations[UpgradeControllerHoldAnnotation] != s.plan.Name
+	return node.Labels[upgradeapi.LabelPlanName(s.plan.Name)] == planNodeDisabled && node.Annotations[UpgradeControllerHoldAnnotation] != s.plan.Name &&
+		node.Annotations[SpreadStepHoldAnnotation] != s.plan.Name
 }
 
 // safeFor: a node the controller may be moved to: one the plan does not take (outside its full selector) or has

@@ -198,3 +198,25 @@ func TestTheControllerMoveRemovesTheLabelWhenTheGuardHasLetGo(t *testing.T) {
 		t.Errorf("nobody holds cp1 any more: the label is removed")
 	}
 }
+
+// Lab run L64 run B: the step guard held the worker the controller ran on before the controller move looked at it. The
+// controller move took the label for somebody else's and did not hold the node; when the guard let go, the plan could
+// take the node with the controller on it. The controller move now holds a node the guard holds as well.
+func TestTheControllerMoveAlsoHoldsANodeTheStepGuardHolds(t *testing.T) {
+	cp1 := l58Node(l58CP1, true, false)
+	cp1.Labels[upgradeapi.LabelPlanName(l58Plan)] = c59Disabled
+	cp1.Annotations = map[string]string{reconcilers.SpreadStepHoldAnnotation: l58Plan}
+	c := testutil.NewFakeClient(testutil.NewTestScheme(), cp1, l58Node(l58CP2, true, false), l58Node(l58CP3, true, false),
+		l58Controller("suc-a", l58CP1, false))
+	rec := l58Reconciler(c, l58At)
+	if _, err := rec.Reconcile(context.Background(), l58Desired()); err != nil {
+		t.Fatal(err)
+	}
+	node := l58Get(t, c, l58CP1)
+	if !l58Held(node) {
+		t.Fatalf("the node of the controller is held for the controller too: %v %v", node.Labels, node.Annotations)
+	}
+	if node.Annotations[reconcilers.SpreadStepHoldAnnotation] != l58Plan {
+		t.Errorf("the guard's hold is not touched: %v", node.Annotations)
+	}
+}

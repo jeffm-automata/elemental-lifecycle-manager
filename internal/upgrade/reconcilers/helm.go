@@ -432,6 +432,7 @@ func (r *HelmReconciler) updateHelmChart(ctx context.Context, chartConfig *upgra
 		metav1.SetMetaDataAnnotation(&existing.ObjectMeta, previousJobAnnotation, string(job.UID))
 	}
 
+	sameVersion := existing.Spec.Version == chart.Version
 	existing.Spec.Version = chart.Version
 	if repoURL.Scheme == "oci" {
 		// HelmChart's referencing OCI images expect the full OCI reference to be
@@ -446,6 +447,7 @@ func (r *HelmReconciler) updateHelmChart(ctx context.Context, chartConfig *upgra
 	if err := r.applyChartSource(ctx, chartConfig, existing); err != nil {
 		return fmt.Errorf("choosing the source of chart %q: %w", chart.GetName(), err)
 	}
+	dropOutdatedChartContent(existing, sameVersion)
 
 	if err := r.resolveHelmChartValues(existing, chartConfig); err != nil {
 		return fmt.Errorf("resolving HelmChart values: %w", err)
@@ -470,6 +472,22 @@ func (r *HelmReconciler) updateHelmChart(ctx context.Context, chartConfig *upgra
 	}
 
 	return r.Update(ctx, existing)
+}
+
+// dropOutdatedChartContent removes the chart archive that an image embedded in the HelmChart (spec.chartContent,
+// written by "elemental3 customize --embed-charts" or "--airgap") when it no longer is the chart to install. The Helm
+// Controller's job installs spec.chartContent whenever it is set, whatever spec.chart, spec.repo and spec.version say:
+// kept at an upgrade, it would install the old chart again under the new version. It is removed when the version
+// changes, or when the chart is now taken from a mirror of the registry setting. It is kept when only the values change
+// and no mirror has the chart: it is the chart of that version, and a cluster without a way out still has it.
+func dropOutdatedChartContent(chart *helmv1.HelmChart, sameVersion bool) {
+	if chart.Spec.ChartContent == "" {
+		return
+	}
+	if _, fromMirror := chart.Annotations[ChartMirrorAnnotation]; sameVersion && !fromMirror {
+		return
+	}
+	chart.Spec.ChartContent = ""
 }
 
 // retryInsteadOf reports whether a chart with the given failure policy gets the policy "retry" when its

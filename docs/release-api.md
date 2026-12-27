@@ -118,6 +118,9 @@ The Lifecycle Manager uses the same file for what it fetches itself:
   alone; it goes back to its repository when the setting has no mirror any more. The `system-upgrade-controller`
   chart is an exception while Rancher manages the cluster: Rancher installs its own controller, and the Lifecycle
   Manager leaves the release's HelmChart to it (annotation `helmcharts.helm.cattle.io/unmanaged`), source included.
+- charts embedded by the node image (`spec.chartContent`, from `elemental3 customize --embed-charts` or `--airgap`):
+  the Helm Controller installs that archive whenever it is set. The Lifecycle Manager removes it when it moves the
+  chart to a new version or to a mirror, and keeps it when only the values change and no mirror has the chart.
 
 Mirror endpoints are tried in their order, then the registry itself, as containerd does; the `rewrite` rules apply.
 An endpoint with a path, and a CA file or client certificate of `configs`, are not used by the Lifecycle Manager.

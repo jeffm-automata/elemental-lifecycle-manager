@@ -130,6 +130,10 @@ spec:
             - name: ELEMENTAL_MOVE_UPGRADE_CONTROLLER
               value: {{ .Values.upgradeController.move | toString | quote }}
             {{- end }}
+            {{- if not (kindIs "invalid" (.Values.stepCordon).enabled) }}
+            - name: ELEMENTAL_CORDON_STEP
+              value: {{ .Values.stepCordon.enabled | toString | quote }}
+            {{- end }}
             {{- if not (kindIs "invalid" .Values.osTrial.uncordonFallback) }}
             - name: ELEMENTAL_OS_TRIAL_UNCORDON_FALLBACK
               value: {{ .Values.osTrial.uncordonFallback | toString | quote }}

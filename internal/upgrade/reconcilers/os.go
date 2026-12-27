@@ -77,6 +77,9 @@ type OSReconciler struct {
 	// Spread moves a replica of the Deployments it is given off a node that runs all of their ready replicas, and
 	// holds the first plan back for a while until it has (see Spreader). Nil: nothing is moved or held.
 	Spread *Spreader
+	// CordonStep cordons together the nodes that one step of a plan takes, before the first of them is drained (see
+	// StepCordoner). Nil: each node is cordoned by its own job, as before.
+	CordonStep *StepCordoner
 	// PodReader lists the pods of the probe. Nil means the client of the reconciler.
 	PodReader client.Reader
 	// Now returns the current time. Nil means time.Now.
@@ -508,9 +511,15 @@ func (r *OSReconciler) Reconcile(ctx context.Context, config *upgrade.Config) (*
 			}
 		}
 
+		// The nodes that one step of the plan takes are cordoned together first, so that a pod evicted from one of them
+		// cannot be placed on another that its own job has not cordoned yet (lab run L62). This comes before the step
+		// guard, so that a replica it moves out of the step cannot start on a node of the step either.
+		cordonNote := r.CordonStep.CordonStep(ctx, p)
+
 		// A plan that takes several nodes at a time does not take, in one step, every node that runs the ready
 		// replicas of a Deployment (lab run L61: cluster DNS without a ready replica for 32 s).
 		step := r.Spread.GuardStep(ctx, p)
+		step.Note += cordonNote
 		if step.Hold != nil {
 			if !concurrent {
 				return step.Hold, nil

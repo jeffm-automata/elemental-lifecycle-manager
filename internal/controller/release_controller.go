@@ -164,8 +164,9 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	release := &lifecyclev1alpha1.Release{}
 	if err := r.Get(ctx, req.NamespacedName, release); err != nil {
 		if apierrors.IsNotFound(err) {
-			// The Release was deleted: the node probe plans it made go with it (removeOrphanProbePlans).
-			return ctrl.Result{}, r.removeOrphanProbePlans(ctx)
+			// The Release was deleted: the node probe plans it made go with it (removeOrphanProbePlans), and nodes
+			// cordoned for a step of a plan that is gone are made schedulable again (ReleaseStaleStepCordons).
+			return ctrl.Result{}, errors.Join(r.removeOrphanProbePlans(ctx), reconcilers.ReleaseStaleStepCordons(ctx, r.Client, time.Now()))
 		}
 		logger.Error(err, "unable to fetch Release")
 		return ctrl.Result{}, err
@@ -174,6 +175,10 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	// Probe plans of a Release that was deleted while the controller did not run are removed with the next one.
 	if err := r.removeOrphanProbePlans(ctx); err != nil {
 		logger.Error(err, "unable to remove the node probe plans of deleted Releases")
+	}
+	// A node cordoned for a step of a plan that is gone (the phase ended, the plan was replaced or deleted).
+	if err := reconcilers.ReleaseStaleStepCordons(ctx, r.Client, time.Now()); err != nil {
+		logger.Error(err, "unable to release the nodes cordoned for a step of a plan that is gone")
 	}
 
 	// Store original Release resource status before any reconciliation has been done

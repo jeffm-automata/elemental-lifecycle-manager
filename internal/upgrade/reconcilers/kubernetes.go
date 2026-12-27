@@ -84,6 +84,10 @@ type KubernetesReconciler struct {
 	// holds the first plan back for a while until it has (see Spreader). Nil: nothing is moved or held.
 	Spread *Spreader
 
+	// CordonStep cordons together the nodes that one step of a plan takes, before the first of them is drained (see
+	// StepCordoner). Nil: each node is cordoned by its own job, as before.
+	CordonStep *StepCordoner
+
 	// Ask asks the nodes what they run (OSReconciler.AskNodes). With the Replace strategy a node then counts as
 	// replaced only when it also runs the operating system image of the release (ReplacedNodes). Nil: the nodes are
 	// counted by their kubelet version only, which does not see a replacement that keeps the Kubernetes version.
@@ -169,8 +173,10 @@ func (r *KubernetesReconciler) Reconcile(ctx context.Context, config *upgrade.Co
 	// Reconcile each plan in the prepared list.
 	for i, p := range plans {
 		// A plan that takes several nodes at a time does not take, in one step, every node that runs the ready
-		// replicas of a Deployment (see Spreader.GuardStep).
+		// replicas of a Deployment (see Spreader.GuardStep). Its nodes are cordoned together first (see StepCordoner).
+		cordonNote := r.CordonStep.CordonStep(ctx, p)
 		step := r.Spread.GuardStep(ctx, p)
+		step.Note += cordonNote
 		if step.Hold != nil {
 			return step.Hold, nil
 		}

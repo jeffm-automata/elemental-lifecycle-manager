@@ -251,6 +251,13 @@ func main() {
 		setupLog.Error(err, "the setting for moving the system-upgrade-controller is ignored, the default is used")
 	}
 	sucPlanReconciler.MoveUpgradeController = moveUpgradeController
+	// The nodes that one step of a plan takes are cordoned together before the first is drained, unless
+	// ELEMENTAL_CORDON_STEP=false (lab run L62: a pod evicted from the first worker of a step was placed on the second,
+	// cordoned 2 s later, and stopped by its reboot without an eviction).
+	cordonStep, err := reconcilers.ParseCordonStep(os.Getenv)
+	if err != nil {
+		setupLog.Error(err, "the setting for cordoning the nodes of a step together is ignored, the default is used")
+	}
 
 	// The reason of a failed chart upgrade is read from the log of the Helm job.
 	jobFailures, err := helm.NewJobFailures()
@@ -344,6 +351,13 @@ func main() {
 		}
 	}
 	kubernetesReconciler := reconcilers.NewKubernetesReconciler(k8sClient, sucPlanReconciler, packagedComponentsHandler)
+	if cordonStep {
+		cordoner := &reconcilers.StepCordoner{Client: k8sClient}
+		osReconciler.CordonStep = cordoner
+		kubernetesReconciler.CordonStep = cordoner
+	} else {
+		setupLog.Info("The nodes of a step of an upgrade plan are cordoned by their own jobs, one after the other")
+	}
 	// Replicas of some Deployments (by default the Rancher cluster agent, which does not exist without Rancher) are
 	// kept from all running on the node that is upgraded. "none" switches it off.
 	if spreader := newSpreader(k8sClient, mgr.GetAPIReader()); spreader != nil {

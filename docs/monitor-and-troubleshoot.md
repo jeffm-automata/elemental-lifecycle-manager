@@ -114,6 +114,8 @@ If this phase fails or stops progressing, inspect the following resources:
 | Kubernetes Packaged Component Pod | `kube-system`             | `helm-install-rke2-<component>` | Inspect the Pod logs for packaged component errors. |
 | LCM Pod                           | LCM namespace             | LCM Pod name | Inspect LCM's logs for Kubernetes upgrade reconciliation errors. |
 
+While the condition waits for nodes to be ready and schedulable on the target version (`waiting for them to be ready and schedulable` or `waiting for node upgrade verification`), its message ends with each node it waits for and why: `not ready`, `cordoned`, or the Kubernetes version the node runs. Look at that node: the phase continues by itself once the node is ready, schedulable and on the version. The phase has no time limit.
+
 ### Additional Helm Charts Upgrade
 
 Condition type: `HelmChartsUpgraded`

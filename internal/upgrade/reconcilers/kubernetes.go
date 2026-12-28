@@ -153,8 +153,9 @@ func (r *KubernetesReconciler) Reconcile(ctx context.Context, config *upgrade.Co
 		// Without plans there is no upgrade to wait for, but the phase still only succeeds for a healthy cluster.
 		if !allNodesAtKubernetesVersion(nodes, k8sConfig.Version) {
 			return &upgrade.PhaseStatus{
-				State:   lifecyclev1alpha1.UpgradeInProgress,
-				Message: fmt.Sprintf("All nodes already run Kubernetes %s, waiting for them to be ready and schedulable", k8sConfig.Version),
+				State: lifecyclev1alpha1.UpgradeInProgress,
+				Message: fmt.Sprintf("All nodes already run Kubernetes %s, waiting for them to be ready and schedulable: %s",
+					k8sConfig.Version, nodesNotUpgraded(nodes, k8sConfig.Version)),
 			}, nil
 		}
 	}
@@ -208,8 +209,9 @@ func (r *KubernetesReconciler) Reconcile(ctx context.Context, config *upgrade.Co
 		workersGone := i > 0 && len(planNodes) == 0
 		if !workersGone && !allNodesAtKubernetesVersion(planNodes, k8sConfig.Version) {
 			return &upgrade.PhaseStatus{
-				State:   lifecyclev1alpha1.UpgradeInProgress,
-				Message: fmt.Sprintf("Plan %s completed, waiting for node upgrade verification", p.Name),
+				State: lifecyclev1alpha1.UpgradeInProgress,
+				Message: fmt.Sprintf("Plan %s completed, waiting for node upgrade verification: %s",
+					p.Name, nodesNotUpgraded(planNodes, k8sConfig.Version)),
 			}, nil
 		}
 
@@ -461,6 +463,32 @@ func allNodesAtKubernetesVersion(nodes []corev1.Node, targetVersion string) bool
 	}
 
 	return true
+}
+
+// nodesNotUpgraded names the nodes that allNodesAtKubernetesVersion waits for, each with what it waits for,
+// so that the phase message says which node keeps the phase from completing.
+func nodesNotUpgraded(nodes []corev1.Node, targetVersion string) string {
+	var out []string
+	for i := range nodes {
+		node := &nodes[i]
+		var why []string
+		if !isNodeReady(node) {
+			why = append(why, "not ready")
+		}
+		if node.Spec.Unschedulable {
+			why = append(why, "cordoned")
+		}
+		if !kubeletVersionMatches(node.Status.NodeInfo.KubeletVersion, targetVersion) {
+			why = append(why, "runs "+node.Status.NodeInfo.KubeletVersion)
+		}
+		if len(why) > 0 {
+			out = append(out, fmt.Sprintf("%s (%s)", node.Name, strings.Join(why, ", ")))
+		}
+	}
+	if len(out) == 0 {
+		return "no nodes found"
+	}
+	return strings.Join(out, "; ")
 }
 
 // isNodeReady returns true if the node has a Ready condition with status True.

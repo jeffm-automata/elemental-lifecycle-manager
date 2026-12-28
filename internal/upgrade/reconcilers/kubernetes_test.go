@@ -314,6 +314,7 @@ var _ = Describe("KubernetesReconciler", func() {
 				Expect(err).NotTo(HaveOccurred())
 				Expect(status.State).To(Equal(lifecyclev1alpha1.UpgradeInProgress))
 				Expect(status.Message).To(ContainSubstring("waiting for node upgrade verification"))
+				Expect(status.Message).To(HaveSuffix(": cp1 (runs v1.29.0)"))
 			})
 
 			It("should return in-progress when node is not ready", func() {
@@ -545,6 +546,7 @@ var _ = Describe("KubernetesReconciler", func() {
 				Expect(err).NotTo(HaveOccurred())
 				Expect(status.State).To(Equal(lifecyclev1alpha1.UpgradeInProgress))
 				Expect(status.Message).To(ContainSubstring("waiting for them to be ready and schedulable"))
+				Expect(status.Message).To(ContainSubstring("cp1 (not ready)"))
 				Expect(planNames).To(BeEmpty())
 			})
 
@@ -559,6 +561,7 @@ var _ = Describe("KubernetesReconciler", func() {
 
 				Expect(err).NotTo(HaveOccurred())
 				Expect(status.State).To(Equal(lifecyclev1alpha1.UpgradeInProgress))
+				Expect(status.Message).To(HaveSuffix(": worker1 (cordoned)"))
 				Expect(planNames).To(BeEmpty())
 
 				worker.Spec.Unschedulable = false

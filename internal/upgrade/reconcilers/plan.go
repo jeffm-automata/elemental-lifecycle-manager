@@ -154,6 +154,11 @@ func (p *SUCPlanReconciler) Reconcile(ctx context.Context, desired *upgradecattl
 		existing := &upgradecattlev1.Plan{}
 		err := p.Get(ctx, client.ObjectKeyFromObject(desired), existing)
 		switch {
+		case err == nil && len(fallbackRecords(existing)) > 0:
+			// L68: a node of the plan fell back from its trial boot, so the upgrade stops here. The node of the controller
+			// stays held as it is: moving the controller and letting its node go would let the plan take that node
+			// (seen in the lab: the held control plane node was cordoned and upgraded after the fallback). The move
+			// goes on once a retry on request has cleared the record.
 		case err == nil:
 			guard = p.guardUpgradeController(ctx, existing, true)
 		case apierrors.IsNotFound(err):

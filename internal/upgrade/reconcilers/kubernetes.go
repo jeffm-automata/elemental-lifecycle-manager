@@ -92,6 +92,9 @@ type KubernetesReconciler struct {
 	// replaced only when it also runs the operating system image of the release (ReplacedNodes). Nil: the nodes are
 	// counted by their kubelet version only, which does not see a replacement that keeps the Kubernetes version.
 	Ask NodeAsker
+
+	// Now returns the current time, for the time limit of the phase (Config.KubernetesNodeTimeout). Nil: time.Now.
+	Now func() time.Time
 }
 
 func NewKubernetesReconciler(
@@ -123,8 +126,23 @@ func (r *KubernetesReconciler) Reconcile(ctx context.Context, config *upgrade.Co
 		"release", config.ReleaseNamespacedName.Name)
 
 	if config.ReplaceNodes() {
+		// The nodes are replaced by somebody else, who owns the time that takes: no time limit (KubernetesNodeTimeout).
 		return r.reconcileReplace(ctx, config)
 	}
+
+	var waiting []waitingNode
+	status, err := r.reconcileInPlace(ctx, config, &waiting)
+	if err != nil {
+		return nil, err
+	}
+	return r.limitWaits(ctx, config, status, waiting)
+}
+
+// reconcileInPlace upgrades Kubernetes on the nodes in place. The nodes that the phase waits for when it returns In
+// progress are added to waiting, for the time limit of the phase (limitWaits).
+func (r *KubernetesReconciler) reconcileInPlace(ctx context.Context, config *upgrade.Config, waiting *[]waitingNode) (*upgrade.PhaseStatus, error) {
+	logger := log.FromContext(ctx)
+	k8sConfig := config.Kubernetes
 
 	// Before doing any upgrades, generate a snapshot of the current Kubernetes related packaged component states.
 	snapshot, err := r.packagedComponentsHandler.GenerateSnapshot(ctx, config)
@@ -152,6 +170,7 @@ func (r *KubernetesReconciler) Reconcile(ctx context.Context, config *upgrade.Co
 
 		// Without plans there is no upgrade to wait for, but the phase still only succeeds for a healthy cluster.
 		if !allNodesAtKubernetesVersion(nodes, k8sConfig.Version) {
+			*waiting = nodesWaitedFor(nodes, k8sConfig.Version)
 			return &upgrade.PhaseStatus{
 				State: lifecyclev1alpha1.UpgradeInProgress,
 				Message: fmt.Sprintf("All nodes already run Kubernetes %s, waiting for them to be ready and schedulable: %s",
@@ -192,6 +211,12 @@ func (r *KubernetesReconciler) Reconcile(ctx context.Context, config *upgrade.Co
 		// This ensures that we do not start any reconciliation of another plan before the
 		// first plan in the list has completed.
 		if result.Status.State != lifecyclev1alpha1.PlanComplete {
+			if result.Status.State == lifecyclev1alpha1.UpgradeInProgress {
+				*waiting, err = r.applyingNotReady(ctx, p)
+				if err != nil {
+					return nil, err
+				}
+			}
 			return result.Status, nil
 		}
 
@@ -208,6 +233,7 @@ func (r *KubernetesReconciler) Reconcile(ctx context.Context, config *upgrade.Co
 
 		workersGone := i > 0 && len(planNodes) == 0
 		if !workersGone && !allNodesAtKubernetesVersion(planNodes, k8sConfig.Version) {
+			*waiting = nodesWaitedFor(planNodes, k8sConfig.Version)
 			return &upgrade.PhaseStatus{
 				State: lifecyclev1alpha1.UpgradeInProgress,
 				Message: fmt.Sprintf("Plan %s completed, waiting for node upgrade verification: %s",
@@ -468,7 +494,20 @@ func allNodesAtKubernetesVersion(nodes []corev1.Node, targetVersion string) bool
 // nodesNotUpgraded names the nodes that allNodesAtKubernetesVersion waits for, each with what it waits for,
 // so that the phase message says which node keeps the phase from completing.
 func nodesNotUpgraded(nodes []corev1.Node, targetVersion string) string {
-	var out []string
+	waiting := nodesWaitedFor(nodes, targetVersion)
+	out := make([]string, 0, len(waiting))
+	for _, w := range waiting {
+		out = append(out, fmt.Sprintf("%s (%s)", w.Name, w.Why))
+	}
+	if len(out) == 0 {
+		return "no nodes found"
+	}
+	return strings.Join(out, "; ")
+}
+
+// nodesWaitedFor returns the nodes that allNodesAtKubernetesVersion waits for, each with what it waits for.
+func nodesWaitedFor(nodes []corev1.Node, targetVersion string) []waitingNode {
+	var out []waitingNode
 	for i := range nodes {
 		node := &nodes[i]
 		var why []string
@@ -482,13 +521,10 @@ func nodesNotUpgraded(nodes []corev1.Node, targetVersion string) string {
 			why = append(why, "runs "+node.Status.NodeInfo.KubeletVersion)
 		}
 		if len(why) > 0 {
-			out = append(out, fmt.Sprintf("%s (%s)", node.Name, strings.Join(why, ", ")))
+			out = append(out, waitingNode{Name: node.Name, Why: strings.Join(why, ", ")})
 		}
 	}
-	if len(out) == 0 {
-		return "no nodes found"
-	}
-	return strings.Join(out, "; ")
+	return out
 }
 
 // isNodeReady returns true if the node has a Ready condition with status True.

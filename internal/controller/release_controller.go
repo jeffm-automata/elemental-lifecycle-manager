@@ -930,6 +930,7 @@ func (r *ReleaseReconciler) parseUpgradeConfig(ctx context.Context, manifest *re
 		return nil, err
 	}
 	config.OnePass = r.OnePassUpgrade
+	config.KubernetesNodeTimeout = ptr.Deref(release.Spec.KubernetesNodeTimeout, metav1.Duration{}).Duration
 	config.AgentHandoff, config.AgentHandoffTimeout = r.AgentHandoff, r.AgentHandoffTimeout
 	config.ReleaseManifest = plan.ReleaseManifestURI(release.Spec.Registry, release.Spec.Version)
 	config.OSTrial, config.OSTrialTimeout, config.OSTrialStable, config.OSTrialHealth =

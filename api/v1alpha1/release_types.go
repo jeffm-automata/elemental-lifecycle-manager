@@ -75,6 +75,12 @@ const (
 	MaxDrainTimeout = 6 * time.Hour
 )
 
+// Limits of ReleaseSpec.KubernetesNodeTimeout when it is set to more than zero.
+const (
+	MinKubernetesNodeTimeout = time.Minute
+	MaxKubernetesNodeTimeout = 24 * time.Hour
+)
+
 // WithdrawnAnnotation marks a release as withdrawn by whoever publishes it: an annotation of the OCI manifest
 // (or index) of the release manifest image. The value is the reason. A withdrawn release stays in its registry,
 // so that clusters which run it keep working, and is refused as an upgrade target.
@@ -194,6 +200,14 @@ type ReleaseSpec struct {
 	// e.g. "10m". Defaults to 15 minutes. It has no effect on nodes that are not drained.
 	// +optional
 	DrainTimeout *metav1.Duration `json:"drainTimeout,omitempty"`
+	// KubernetesNodeTimeout limits how long the Kubernetes phase waits for one node, e.g. "20m": a node that is not
+	// ready, is cordoned or does not run the Kubernetes version of the release once its upgrade is done, or whose
+	// upgrade job waits on it while it is not ready. When one node has kept the phase waiting for longer, the phase
+	// fails with the node, and nothing else is upgraded until the node is repaired (the phase then goes on by
+	// itself) or a retry is requested (lifecycle.suse.com/retry-requested), which gives every node the time again.
+	// Unset or "0s": no limit, the phase waits for as long as it takes. Otherwise between one minute and 24 hours.
+	// +optional
+	KubernetesNodeTimeout *metav1.Duration `json:"kubernetesNodeTimeout,omitempty"`
 	// UpgradeStrategy specifies how the nodes of the cluster reach the operating system and
 	// Kubernetes versions of the target release.
 	// InPlace, the default when empty, upgrades every node in place.

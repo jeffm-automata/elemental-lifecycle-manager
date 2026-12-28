@@ -49,6 +49,7 @@ spec:
 | `spec.disableDrain` | Disables node drains during upgrade phases. Defaults to `false`.        | `false`  |
 | `spec.drainEveryNode` | Drains also the node of a role that has only one node (the only control plane node, the only worker), which is otherwise cordoned and not drained. Can not be combined with `spec.disableDrain`. Defaults to `false`. See [Drain](#drain). | `false`  |
 | `spec.workerConcurrency` | Maximum number of worker nodes upgraded at the same time during the operating system and Kubernetes upgrade phases. Must be `1` or greater. Defaults to `1`. See [Worker Concurrency](#worker-concurrency). | `false`  |
+| `spec.kubernetesNodeTimeout` | How long the Kubernetes phase waits for one node (e.g. `20m`) before it fails with that node. `0s` or unset: no limit, the phase waits as long as it takes (the default). Otherwise between `1m` and `24h`. See [Kubernetes Node Timeout](#kubernetes-node-timeout). | `false`  |
 | `spec.upgradeStrategy` | How the nodes reach the operating system and Kubernetes versions of the release: `InPlace` or `Replace`. Defaults to `InPlace`. See [Upgrade Strategy](#upgrade-strategy). | `false`  |
 | `spec.componentConfiguration.helm` | Provide configurations to Helm chart components specified in the release. | `false` |
 
@@ -73,7 +74,18 @@ The drain of the system-upgrade-controller never evicts the controller's own pod
 
 The step guard and the controller move hold a node with the same label. When both hold the same node (the controller runs on a node the guard holds back), the first to let go leaves the label in place and only drops its own annotation; the label goes when neither annotation names the plan any more. The controller move also holds the controller's node when the guard holds it already, so that the guard letting it go never leaves it without a hold. In lab run L64 (1 + 3 nodes, `workerConcurrency: 2`) the guard let go of the worker the controller ran on while the controller move still held it, the plan took that node with the controller on it, and the reboot stopped the controller without an eviction.
 
-### Upgrade Strategy
+### Kubernetes Node Timeout
+
+The Kubernetes phase waits for nodes: for every node to be ready, schedulable and on the Kubernetes version of the release once its upgrade (or, when the nodes run the version already, the operating system phase) is done, and for a node that the upgrade job of a plan is applied on while that node is not ready. Without a limit it waits for as long as that takes: in lab runs L68 and L69 RKE2 was stopped on a worker, and the phase reported "waiting" for 15 min 35 s and 10 min until the service was started again, with nothing for the user to do.
+
+`spec.kubernetesNodeTimeout` limits the wait per node. The Lifecycle Manager records on each node that the phase waits for since when it does (annotation `lifecycle.suse.com/kubernetes-waiting-since`, removed once the phase no longer waits for the node; the time counts on through a restart or a change of leader). Once a node has kept the phase waiting for the limit, `KubernetesUpgraded` and `Applied` are `Failed`, with a message that names the node, why it is waited for, since when, and what to do. While the phase has failed nothing else is upgraded: no further plan is reconciled and the chart phase does not start; the node is left as it is (not cordoned, drained or restarted). Then:
+
+* when the node comes back by itself (or is repaired, or is removed from the cluster), the phase goes on at its next reconcile (within 30 s) without a request, and the failure is cleared: what it reported is no longer true, and the limit stopped nothing that would have to be started again;
+* a new value of the annotation `lifecycle.suse.com/retry-requested` on the Release (the same request that retries a given-up plan or a node that fell back from its trial boot) gives every node that the phase waits for the full limit again;
+* as with every failed upgrade the Release can be edited, e.g. to raise the limit or set it to `0s`.
+
+The limit does not apply with `upgradeStrategy: Replace`, where whoever replaces the nodes owns the time that takes.
+
 
 `spec.upgradeStrategy` selects how the nodes of the cluster reach the operating system and Kubernetes versions of the release:
 

@@ -284,6 +284,11 @@ func (in *ReleaseSpec) DeepCopyInto(out *ReleaseSpec) {
 		*out = new(v1.Duration)
 		**out = **in
 	}
+	if in.KubernetesNodeTimeout != nil {
+		in, out := &in.KubernetesNodeTimeout, &out.KubernetesNodeTimeout
+		*out = new(v1.Duration)
+		**out = **in
+	}
 	if in.ComponentConfig != nil {
 		in, out := &in.ComponentConfig, &out.ComponentConfig
 		*out = new(ComponentConfig)

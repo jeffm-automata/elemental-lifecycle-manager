@@ -124,6 +124,15 @@ spec:
                   DrainTimeout specifies how long a node is given to evict its workloads before its upgrade job is failed,
                   e.g. "10m". Defaults to 15 minutes. It has no effect on nodes that are not drained.
                 type: string
+              kubernetesNodeTimeout:
+                description: |-
+                  KubernetesNodeTimeout limits how long the Kubernetes phase waits for one node, e.g. "20m": a node that is not
+                  ready, is cordoned or does not run the Kubernetes version of the release once its upgrade is done, or whose
+                  upgrade job waits on it while it is not ready. When one node has kept the phase waiting for longer, the phase
+                  fails with the node, and nothing else is upgraded until the node is repaired (the phase then goes on by
+                  itself) or a retry is requested (lifecycle.suse.com/retry-requested), which gives every node the time again.
+                  Unset or "0s": no limit, the phase waits for as long as it takes. Otherwise between one minute and 24 hours.
+                type: string
               registry:
                 description: Registry specifies an OCI registry to fetch release metadata
                   from.

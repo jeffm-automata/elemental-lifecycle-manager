@@ -61,6 +61,9 @@ type Config struct {
 	ComponentsOnly bool
 	// DrainTimeout replaces the default time a node is given to evict its workloads. Zero keeps the default.
 	DrainTimeout time.Duration
+	// KubernetesNodeTimeout is how long the Kubernetes phase waits for one node before it fails with it
+	// (ReleaseSpec.KubernetesNodeTimeout). Zero or less: no limit.
+	KubernetesNodeTimeout time.Duration
 	// ControlPlaneConcurrency is the number of control plane nodes upgraded at the same time. Values below 2
 	// mean one at a time.
 	ControlPlaneConcurrency int64

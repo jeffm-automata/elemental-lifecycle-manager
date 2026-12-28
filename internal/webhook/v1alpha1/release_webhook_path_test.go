@@ -325,3 +325,27 @@ func TestDrainEveryNodeAndDisableDrainContradict(t *testing.T) {
 	_, err = validator(nodes...).ValidateUpdate(ctx, same, changed)
 	expectRefused(t, err, "must come with an increment of the version")
 }
+
+// C71: the time limit of the Kubernetes phase is off (unset or 0s) or between one minute and 24 hours.
+func TestKubernetesNodeTimeoutIsValidated(t *testing.T) {
+	ctx := context.Background()
+	nodes := []client.Object{controlPlaneNode("cp1"), pathNode("worker1", "v1.37.2+rke2r1")}
+	with := func(timeout *time.Duration) *lifecyclev1alpha1.Release {
+		rel := pathRelease("1.37.2-32.1-e3p.1", "")
+		if timeout != nil {
+			rel.Spec.KubernetesNodeTimeout = &metav1.Duration{Duration: *timeout}
+		}
+		return rel
+	}
+	for _, ok := range []*time.Duration{nil, new(time.Duration(0)), new(time.Minute), new(20 * time.Minute), new(24 * time.Hour)} {
+		if _, err := validator(nodes...).ValidateCreate(ctx, with(ok)); err != nil {
+			t.Errorf("kubernetesNodeTimeout %v must be accepted: %v", ok, err)
+		}
+	}
+	_, err := validator(nodes...).ValidateCreate(ctx, with(new(30*time.Second)))
+	expectRefused(t, err, "kubernetesNodeTimeout must be 0s (no limit) or between 1m0s and 24h0m0s, got 30s")
+	_, err = validator(nodes...).ValidateCreate(ctx, with(new(25*time.Hour)))
+	expectRefused(t, err, "kubernetesNodeTimeout must be 0s (no limit) or between")
+	_, err = validator(nodes...).ValidateCreate(ctx, with(new(-time.Minute)))
+	expectRefused(t, err, "kubernetesNodeTimeout must be 0s (no limit) or between")
+}

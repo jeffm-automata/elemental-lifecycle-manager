@@ -218,12 +218,18 @@ func (r *ReleaseValidator) ValidateUpdate(ctx context.Context, oldRelease, newRe
 }
 
 // validateRollout checks the options that say how nodes are taken out of service: the drain timeout must be
-// between one minute and six hours, and the control plane concurrency must leave etcd its quorum with the
+// between one minute and six hours, the Kubernetes node timeout 0 or between one minute and 24 hours, and the control plane concurrency must leave etcd its quorum with the
 // control plane nodes that the cluster has.
 func (r *ReleaseValidator) validateRollout(ctx context.Context, release *lifecyclev1alpha1.Release) error {
 	if t := release.Spec.DrainTimeout; t != nil && (t.Duration < lifecyclev1alpha1.MinDrainTimeout || t.Duration > lifecyclev1alpha1.MaxDrainTimeout) {
 		return fmt.Errorf("drainTimeout must be between %s and %s, got %s",
 			lifecyclev1alpha1.MinDrainTimeout, lifecyclev1alpha1.MaxDrainTimeout, t.Duration)
+	}
+
+	if t := release.Spec.KubernetesNodeTimeout; t != nil && t.Duration != 0 &&
+		(t.Duration < lifecyclev1alpha1.MinKubernetesNodeTimeout || t.Duration > lifecyclev1alpha1.MaxKubernetesNodeTimeout) {
+		return fmt.Errorf("kubernetesNodeTimeout must be 0s (no limit) or between %s and %s, got %s",
+			lifecyclev1alpha1.MinKubernetesNodeTimeout, lifecyclev1alpha1.MaxKubernetesNodeTimeout, t.Duration)
 	}
 
 	if release.Spec.DisableDrain && release.Spec.DrainEveryNode {

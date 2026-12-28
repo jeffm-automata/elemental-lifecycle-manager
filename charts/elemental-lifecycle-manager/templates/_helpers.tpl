@@ -71,8 +71,52 @@ Expands the name of the controller's manager ClusterRoleBinding.
 Returns true when leader election should be enabled for the controller.
 */}}
 {{- define "elemental-lifecycle-manager.leaderElectionEnabled" -}}
-{{- if gt (int .Values.replicaCount) 1 -}}
+{{- $enabled := (.Values.leaderElection).enabled -}}
+{{- if and (gt (int .Values.replicaCount) 1) (not (kindIs "invalid" $enabled)) (not $enabled) -}}
+{{- fail "leaderElection.enabled=false needs replicaCount=1: two replicas without leader election would both run the controllers" -}}
+{{- end -}}
+{{- if or (gt (int .Values.replicaCount) 1) (kindIs "invalid" $enabled) $enabled -}}
 true
+{{- end -}}
+{{- end -}}
+
+{{/*
+Returns true when the chart creates a PodDisruptionBudget: podDisruptionBudget.enabled, or, when that is empty (null),
+whenever more than one replica runs. A budget that leaves no replica to evict would block every drain of the node
+the only replica runs on, so it is refused.
+*/}}
+{{- define "elemental-lifecycle-manager.pdbEnabled" -}}
+{{- $pdb := .Values.podDisruptionBudget | default dict -}}
+{{- $enabled := $pdb.enabled -}}
+{{- if kindIs "invalid" $enabled -}}
+{{- $enabled = gt (int .Values.replicaCount) 1 -}}
+{{- end -}}
+{{- if $enabled -}}
+{{- $min := $pdb.minAvailable | default 1 -}}
+{{- if and (not (kindIs "string" $min)) (ge (int $min) (int .Values.replicaCount)) -}}
+{{- fail (printf "podDisruptionBudget.minAvailable=%v needs replicaCount above it (replicaCount=%v): no replica could ever be evicted and the drain of its node would never end" $min .Values.replicaCount) -}}
+{{- end -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/*
+The affinity of the pods: .Values.affinity when it is set; otherwise, with more than one replica and podAntiAffinity
+"soft", a preferred (not required) anti-affinity over the nodes, so that the replicas run on different nodes where
+there are several and still all start on a cluster of one node.
+*/}}
+{{- define "elemental-lifecycle-manager.affinity" -}}
+{{- if .Values.affinity -}}
+{{- toYaml .Values.affinity -}}
+{{- else if and (gt (int .Values.replicaCount) 1) (eq (toString (.Values.podAntiAffinity | default "soft")) "soft") -}}
+podAntiAffinity:
+  preferredDuringSchedulingIgnoredDuringExecution:
+    - weight: 100
+      podAffinityTerm:
+        topologyKey: kubernetes.io/hostname
+        labelSelector:
+          matchLabels:
+            {{- include "elemental-lifecycle-manager.selectorLabels" . | nindent 12 }}
 {{- end -}}
 {{- end -}}
 

@@ -5,8 +5,16 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "elemental-lifecycle-manager.labels" . | nindent 4 }}
+    {{- if and (gt (int .Values.replicaCount) 1) .Values.spreadDuringUpgrades }}
+    {{- /* C69: the Spreader moves one replica off a node before an upgrade plan takes it, when both run there. */}}
+    lifecycle.suse.com/spread-replicas: "true"
+    {{- end }}
 spec:
   replicas: {{ .Values.replicaCount }}
+  {{- with .Values.updateStrategy }}
+  strategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "elemental-lifecycle-manager.selectorLabels" . | nindent 6 }}
@@ -156,6 +164,12 @@ spec:
           {{- end }}
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
+          {{- with .Values.preStopSleepSeconds }}
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: {{ . }}
+          {{- end }}
           livenessProbe:
             httpGet:
               path: /healthz
@@ -197,9 +211,9 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.affinity }}
+      {{- with include "elemental-lifecycle-manager.affinity" . }}
       affinity:
-        {{- toYaml . | nindent 8 }}
+        {{- . | nindent 8 }}
       {{- end }}
       {{- with .Values.tolerations }}
       tolerations:
@@ -226,4 +240,4 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
       {{- end }}
-      terminationGracePeriodSeconds: 10
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds | default 15 }}

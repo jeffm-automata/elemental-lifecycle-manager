@@ -1,0 +1,18 @@
+{{- if include "elemental-lifecycle-manager.pdbEnabled" . }}
+# C69: a voluntary disruption (the drain of an upgrade, an eviction by the Lifecycle Manager itself) never takes the
+# last ready replica, so that the Release webhook keeps an endpoint. A replica that is not ready can always be evicted
+# (unhealthyPodEvictionPolicy AlwaysAllow): a replica that does not start must not block the drain of its node.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "elemental-lifecycle-manager.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "elemental-lifecycle-manager.labels" . | nindent 4 }}
+spec:
+  minAvailable: {{ (.Values.podDisruptionBudget).minAvailable | default 1 }}
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
+    matchLabels:
+      {{- include "elemental-lifecycle-manager.selectorLabels" . | nindent 6 }}
+{{- end }}

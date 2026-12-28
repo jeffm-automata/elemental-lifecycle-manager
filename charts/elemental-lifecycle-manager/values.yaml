@@ -1,4 +1,59 @@
+# How many replicas of the Lifecycle Manager run. Every replica serves the Release admission webhook; the controllers run
+# in one replica at a time (leader election, the Lease aeabae07.suse.com in the chart's namespace). With 1 the webhook
+# has no endpoint while the node of the replica is down (lab runs L68 and L69: about 3 min with a worker's Kubernetes
+# stopped), and every edit of a Release fails in that time (failurePolicy Fail). With 2 on two nodes the other
+# replica answers. With more than one replica the chart also adds, unless switched off below: a preferred
+# anti-affinity over the nodes, a PodDisruptionBudget (minAvailable 1) and the spread label for upgrades.
+#
+# Kept at 1 by default: on a cluster of one node a second replica brings nothing (both stop with the node) and costs
+# a pod. 2 is meant for clusters of two nodes or more where the Lifecycle Manager can run on at least two of them.
+# Do not set 2 on a single node cluster together with the Release's drainEveryNode: the budget then lets the drain
+# evict one replica only, its replacement cannot start on the cordoned node, and the drain waits until its timeout.
+#
+# CARRIED BUILD (0.3.1-e3p.37, C69): what the chart adds for more than one replica is new; the default stays 1.
 replicaCount: 1
+
+# Leader election of the controllers. On by default also for one replica: in a rollout of the Deployment (an upgrade
+# of the Lifecycle Manager by a Release) the new pod starts before the old one stops, and without the election both
+# ran the controllers for a few seconds. A leader that stops gives up the Lease at once. It can only be switched off
+# with replicaCount 1; the chart refuses false with more replicas.
+# CARRIED BUILD (0.3.1-e3p.37, C69): on by default; before, only with replicaCount above 1.
+leaderElection:
+  enabled: true
+
+# PodDisruptionBudget of the Lifecycle Manager's pods. enabled: null creates it whenever replicaCount is above 1,
+# true or false decides. minAvailable must be below replicaCount (the chart refuses otherwise), so a drain can always
+# evict one replica once the others are ready. A replica that is not ready can always be evicted.
+# CARRIED BUILD (0.3.1-e3p.37, C69): new.
+podDisruptionBudget:
+  enabled: null
+  minAvailable: 1
+
+# With more than one replica and no affinity set below: "soft" asks the scheduler to put the replicas on different
+# nodes (preferred, so all replicas still start on a single node); "none" adds nothing.
+# CARRIED BUILD (0.3.1-e3p.37, C69): new.
+podAntiAffinity: soft
+
+# With more than one replica, label the Deployment lifecycle.suse.com/spread-replicas=true, so that during the OS and
+# Kubernetes phases of an upgrade one replica is moved off a node before it is taken when both run there (see spread).
+# CARRIED BUILD (0.3.1-e3p.37, C69): new.
+spreadDuringUpgrades: true
+
+# Rollout of the Deployment, also when a Release upgrades the Lifecycle Manager itself: a new pod is started and must
+# be ready (its webhook answers) before an old one is stopped, so a ready replica serves the webhook throughout.
+# CARRIED BUILD (0.3.1-e3p.37, C69): explicit; before, the Kubernetes default (25 %), which gives the same for 1 and 2.
+updateStrategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxUnavailable: 0
+    maxSurge: 1
+
+# A stopping pod keeps answering webhook requests for these seconds before it is told to stop, while its endpoint is
+# removed from the Service on every node. 0 or null: no preStop hook. Needs Kubernetes 1.30 or later (sleep action).
+# terminationGracePeriodSeconds includes them; the manager has 5 s to stop its controllers and give up the Lease.
+# CARRIED BUILD (0.3.1-e3p.37, C69): new; the grace period was 10 s.
+preStopSleepSeconds: 5
+terminationGracePeriodSeconds: 15
 
 image:
   repository: registry.suse.com/elemental/elemental-lifecycle-manager

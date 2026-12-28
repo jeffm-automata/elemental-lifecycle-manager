@@ -11,6 +11,8 @@ metadata:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
+  # Only ready replicas get webhook requests (publishNotReadyAddresses stays false): a replica is ready once its
+  # webhook server answers, whether or not it leads (C69).
   ports:
     - port: {{ .Values.webhook.service.port }}
       protocol: TCP

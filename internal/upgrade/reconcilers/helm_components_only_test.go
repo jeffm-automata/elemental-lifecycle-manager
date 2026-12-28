@@ -346,9 +346,24 @@ var _ = Describe("HelmReconciler, for a change of the component configuration al
 			Expect(status.State).To(Equal(lifecyclev1alpha1.UpgradeSucceeded))
 		})
 
-		It("keeps waiting for a Job with failed attempts when a chart is upgraded with a release", func() {
-			replaceJob(changedJob, batchv1.JobStatus{Failed: 5, Active: 1})
-			reconciler.JobFailure = func(context.Context, *batchv1.Job) (int32, string) { return 9, "Error: again" }
+		// L68: an upgrade to a new release that also set a value the chart refused stayed in progress, and the
+		// Release, which can not be edited while an upgrade is in progress, could not be corrected.
+		It("reports the failure of a Job that is still retried when a chart is upgraded with a release as well", func() {
+			const refused = "Error: UPGRADE FAILED: values don't meet the specifications of the schema: replicaCount: Invalid type"
+			replaceJob(changedJob, batchv1.JobStatus{Active: 1})
+			reconciler.JobFailure = func(context.Context, *batchv1.Job) (int32, string) { return 9, refused }
+			config.ComponentsOnly = false
+
+			status, err := reconciler.Reconcile(ctx, config)
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(status.State).To(Equal(lifecyclev1alpha1.UpgradeFailed))
+			Expect(status.Message).To(Equal("Chart changed upgrade failed: 9 attempts of the Helm job have failed: " + refused))
+		})
+
+		It("waits after one failed attempt when a chart is upgraded with a release", func() {
+			replaceJob(changedJob, batchv1.JobStatus{Failed: 1, Active: 1})
+			reconciler.JobFailure = func(context.Context, *batchv1.Job) (int32, string) { return 1, "Error: once" }
 			config.ComponentsOnly = false
 
 			status, err := reconciler.Reconcile(ctx, config)

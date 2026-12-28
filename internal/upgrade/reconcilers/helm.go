@@ -50,11 +50,13 @@ const (
 	// The Helm Controller watches for HelmChart resources in this namespace.
 	HelmChartNamespace = "kube-system"
 
-	// componentsOnlyFailedAttempts is the number of failed attempts of a chart's Job after which a change of
-	// the chart configuration alone is reported as failed. The Helm Controller retries such a Job without an
-	// end that matters (its pod restarts the container in place; the Job's own limit is a thousand pods), and
-	// the Release could not be edited while it does.
-	componentsOnlyFailedAttempts = 2
+	// failedAttemptsReported is the number of failed attempts of a chart's Job after which the chart is reported
+	// as failed, for a change of the chart configuration alone and for an upgrade to a new release alike. The Helm
+	// Controller retries such a Job without an end that matters (its pod restarts the container in place; the
+	// Job's limit is the HelmChart's backOffLimit, by default a thousand), and the Release can not be edited while
+	// the upgrade is in progress: without the report a value that the chart refuses could never be corrected
+	// (L68: an upgrade that also set a cert-manager value the chart's schema refuses stayed in progress).
+	failedAttemptsReported = 2
 
 	// previousJobAnnotation holds the UID of the Job the Helm Controller ran for the previous HelmChart spec.
 	// The Helm Controller reuses Job names, so this tells the old Job apart from its replacement.
@@ -597,13 +599,9 @@ func (r *HelmReconciler) evaluateHelmChartJobStatus(ctx context.Context, chart *
 	})
 
 	if idx == -1 {
-		if !r.componentsOnly {
-			return helm.ChartStateInProgress, "", nil
-		}
-
 		attempts, reason := r.jobFailure(ctx, job)
 		attempts = max(attempts, job.Status.Failed)
-		if attempts < componentsOnlyFailedAttempts {
+		if attempts < failedAttemptsReported {
 			return helm.ChartStateInProgress, "", nil
 		}
 

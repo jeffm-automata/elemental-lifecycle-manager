@@ -46,7 +46,7 @@ import (
 func TestLeaderElectionIsOffWithoutTheFlag(t *testing.T) {
 	opts := ctrl.Options{}
 	ha.LeaderElection(&opts, false)
-	if opts.LeaderElection || opts.LeaderElectionReleaseOnCancel || opts.GracefulShutdownTimeout != nil {
+	if opts.LeaderElection || opts.LeaderElectionReleaseOnCancel || opts.GracefulShutdownTimeout != nil || opts.LeaseDuration != nil {
 		t.Fatalf("leader election set up without --leader-elect: %+v", opts)
 	}
 	if opts.LeaderElectionID != ha.LeaderElectionID {
@@ -67,6 +67,27 @@ func TestLeaderElectionStepsDownWhenStopped(t *testing.T) {
 	// The chart gives a pod 10 s after its preStop hook; the Lease has to be given up within them.
 	if opts.GracefulShutdownTimeout == nil || *opts.GracefulShutdownTimeout >= 10*time.Second {
 		t.Fatalf("graceful shutdown %v does not fit into the pod's 10 s", opts.GracefulShutdownTimeout)
+	}
+}
+
+// L74: a leader that cannot renew for 10 s (controller-runtime's default) ends its process and takes its webhook
+// server with it; a kube-apiserver stopped for an OS upgrade stalled the leader's API calls longer than that.
+func TestLeaderRidesOutAnAPIStall(t *testing.T) {
+	opts := ctrl.Options{}
+	ha.LeaderElection(&opts, true)
+	if opts.LeaseDuration == nil || opts.RenewDeadline == nil || opts.RetryPeriod == nil {
+		t.Fatalf("lease timings left to the defaults: %+v", opts)
+	}
+	if *opts.RenewDeadline < 30*time.Second {
+		t.Fatalf("renew deadline %v: a leader gives up during an API stall of that length", *opts.RenewDeadline)
+	}
+	// The other replica may take the Lease only after the leader has stopped acting on it, with room for clock skew.
+	if *opts.LeaseDuration-*opts.RenewDeadline < 10*time.Second {
+		t.Fatalf("lease duration %v leaves less than 10 s over the renew deadline %v", *opts.LeaseDuration, *opts.RenewDeadline)
+	}
+	// A stopping leader releases the Lease; the next replica sees that within one retry period.
+	if *opts.RetryPeriod > 2*time.Second {
+		t.Fatalf("retry period %v makes a rollout hand-over slower than before", *opts.RetryPeriod)
 	}
 }
 
@@ -134,7 +155,7 @@ func TestTwoReplicasOneLeaderBothReady(t *testing.T) {
 	}
 	stopped := time.Now()
 	leader.stop(t)
-	// Without the release on cancel the follower waits for the lease to run out (15 s) and its next retry.
+	// Without the release on cancel the follower waits for the lease to run out (60 s) and its next retry.
 	waitFor(t, 10*time.Second, "the other replica to take over", follower.leading)
 	t.Logf("takeover after %s", time.Since(stopped).Round(100*time.Millisecond))
 	if follower.ready() != nil {

@@ -41,6 +41,21 @@ const LeaderElectionID = "aeabae07.suse.com"
 // within them, or the next replica waits the full lease duration (15 s) before it takes over.
 const GracefulShutdownTimeout = 5 * time.Second
 
+// LeaseDuration, RenewDeadline and RetryPeriod are the timings of the Lease. controller-runtime's defaults (15 s, 10 s,
+// 2 s) make a leader give up when it cannot renew for 10 s, and a replica that loses the Lease ends its process
+// (the manager returns "leader election lost"), so its webhook server stops too and the pod restarts. In lab run L74 a
+// 3 + 2 cluster's leader could not reach the API for more than 10 s while one control plane node stopped its
+// kube-apiserver for the OS upgrade (the in-cluster Service still routed to it): the leader restarted and one Release
+// edit failed with "failed calling webhook". With 45 s a leader rides out such a stall. A stopping leader still gives
+// the Lease up at once (release on cancel), so a rollout or a drain hands over within RetryPeriod; only a replica that
+// dies without stopping is replaced later (LeaseDuration after its last renewal), and the webhook, which every replica
+// serves, is not affected by that.
+const (
+	LeaseDuration = 60 * time.Second
+	RenewDeadline = 45 * time.Second
+	RetryPeriod   = 2 * time.Second
+)
+
 // LeaderElection sets the leader election of the manager. enabled comes from --leader-elect, which the chart sets.
 //
 // A leader steps down when it is stopped (LeaderElectionReleaseOnCancel), so that the replica that replaces it in a
@@ -51,6 +66,8 @@ func LeaderElection(opts *ctrl.Options, enabled bool) {
 	opts.LeaderElectionID = LeaderElectionID
 	if enabled {
 		opts.LeaderElectionReleaseOnCancel = true
+		lease, renew, retry := LeaseDuration, RenewDeadline, RetryPeriod
+		opts.LeaseDuration, opts.RenewDeadline, opts.RetryPeriod = &lease, &renew, &retry
 		timeout := GracefulShutdownTimeout
 		opts.GracefulShutdownTimeout = &timeout
 	}

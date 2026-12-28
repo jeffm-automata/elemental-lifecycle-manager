@@ -160,7 +160,7 @@ spec and hash do not change, so the nodes done are not visited again) and remove
 pods that this removal kills (a container ending with exit code 137 or 143, or a pod failing as a whole while it is
 removed, after the fallback) are not listed in `status.failedAttempts`: they are the stop, not attempts. The
 nodes of the plan that are not upgraded and not being upgraded get the same label (named in the plan's annotation
-`lifecycle.suse.com/trial-held-nodes`), so the plan takes no further node; a node being upgraded is left to finish. With
+`lifecycle.suse.com/trial-held-nodes`), so the plan takes no further node; a node being upgraded is left to finish. A node held because the system-upgrade-controller runs on it stays held: the controller is not moved off it until a retry is requested. With
 the chart value `osTrial.uncordonFallback` (default true) the node is made schedulable again once no pod of its job runs
 on it, once; with false it stays cordoned. A new value of the annotation `lifecycle.suse.com/retry-requested` on the
 Release tries the upgrade of the fallen-back nodes again: each gets the value in its annotation
